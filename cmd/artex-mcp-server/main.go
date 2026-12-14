@@ -25,7 +25,7 @@ import (
 const (
 	protocolVersion  = "2024-11-05"
 	serverName       = "artex-mcp-server"
-	serverVersion    = "0.1.0"
+	serverVersion    = "0.2.0"
 	maxRPCRequest    = 1 << 20 // 1 MiB
 	maxHTTPBodyBytes = 512 << 10
 	defaultTimeout   = 30 * time.Second
@@ -195,15 +195,29 @@ func newMCPServer(client *apiClient) *mcpServer {
 				Annotations: ro,
 			},
 			{
-				Name:        "artex_create_task",
-				Description: "Create a new ARTEX task with a target description, goal, and optional task_mode ('goal' or 'coverage') and coverage_profile ('web_api', 'auth_access', 'recon_surface').",
+				Name: "artex_create_task",
+				Description: "Create AND IMMEDIATELY START a new ARTEX task (ARTEX has no draft state). " +
+					"Either pass description and goal, or a template_id whose description, goal, category and task-level " +
+					"intercept rules are copied (explicit arguments override the template). Optional: test-account " +
+					"credentials, timeout, LLM profile chain, source tasks, target gate, and Turbo. Turbo defaults to OFF " +
+					"here (the server default is on): pass turbo=true only to auto-accept approval requests.",
 				InputSchema: obj(map[string]any{
 					"name":             str("optional display name for the task"),
-					"description":      str("target scope, context, and instructions"),
-					"goal":             str("primary security testing objective"),
+					"template_id":      str("optional numeric task template ID to copy description, goal, category and intercept rules from"),
+					"description":      str("target scope, context, and instructions (required unless template_id is given)"),
+					"goal":             str("primary security testing objective (required unless template_id is given)"),
 					"task_mode":        map[string]any{"type": "string", "enum": []string{"goal", "coverage"}, "description": "optional execution mode (default goal)"},
 					"coverage_profile": map[string]any{"type": "string", "enum": []string{"web_api", "auth_access", "recon_surface"}, "description": "optional coverage profile when task_mode is coverage"},
-				}, "description", "goal"),
+					"category_id":      map[string]any{"type": "integer", "minimum": 1, "description": "optional task category ID (overrides the template's)"},
+					"credentials":      credentialsSchema,
+					"intercept_rules":  interceptRulesSchema,
+					"timeout_minutes":  map[string]any{"type": "integer", "minimum": 0, "description": "optional task timeout in minutes; 0 or omitted = no limit"},
+					"llm_profile_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer", "minimum": 1}, "description": "optional ordered LLM profile chain; the first entry is used initially"},
+					"llm_rotate":       map[string]any{"type": "boolean", "description": "optional: rotate worker intents across llm_profile_ids"},
+					"source_task_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "optional numeric IDs of earlier tasks whose results this task inherits read-only"},
+					"target_gate":      map[string]any{"type": "boolean", "description": "optional approval gate for new targets; omitted = server default (on when intercept rules are set)"},
+					"turbo":            map[string]any{"type": "boolean", "description": "optional: auto-accept approval requests; default false"},
+				}),
 				Annotations: wr,
 			},
 			{
@@ -248,8 +262,210 @@ func newMCPServer(client *apiClient) *mcpServer {
 				}, "finding_id"),
 				Annotations: wr,
 			},
+			{
+				Name:        "artex_list_task_templates",
+				Description: "List saved task templates (name, description, goal, category and task-level intercept rules).",
+				InputSchema: obj(map[string]any{}),
+				Annotations: ro,
+			},
+			{
+				Name:        "artex_create_task_template",
+				Description: "Save a reusable task template. A template never starts a task; use it with artex_create_task template_id or the New task form.",
+				InputSchema: obj(map[string]any{
+					"name":            str("unique template name"),
+					"description":     str("target scope, context, and instructions"),
+					"goal":            str("primary security testing objective"),
+					"category_id":     map[string]any{"type": "integer", "minimum": 1, "description": "optional task category ID"},
+					"intercept_rules": interceptRulesSchema,
+				}, "name", "description", "goal"),
+				Annotations: wr,
+			},
+			{
+				Name:        "artex_update_task_template",
+				Description: "Update fields of a saved task template. Only the fields passed are changed; intercept_rules, when passed, replaces the whole rule list.",
+				InputSchema: obj(map[string]any{
+					"template_id":     str("numeric task template ID"),
+					"name":            str("optional new name"),
+					"description":     str("optional new description"),
+					"goal":            str("optional new goal"),
+					"category_id":     map[string]any{"type": "integer", "minimum": 1, "description": "optional new task category ID"},
+					"intercept_rules": interceptRulesSchema,
+				}, "template_id"),
+				Annotations: wr,
+			},
+			{
+				Name:        "artex_list_task_goals",
+				Description: "List a task's goals with their state (open, met, abandoned).",
+				InputSchema: obj(map[string]any{"task_id": str("numeric task ID")}, "task_id"),
+				Annotations: ro,
+			},
+			{
+				Name:        "artex_edit_goal",
+				Description: "Edit the text (and optionally vulnclass) of an OPEN goal. This wakes the planner and revives a finished task (done/failed/timeout) back to running, starting a fresh timeout window.",
+				InputSchema: obj(map[string]any{
+					"task_id":   str("numeric task ID"),
+					"goal_id":   str("numeric goal ID"),
+					"text":      str("new goal text"),
+					"vulnclass": str("optional vulnerability class label"),
+				}, "task_id", "goal_id", "text"),
+				Annotations: wr,
+			},
+			{
+				Name:        "artex_list_task_intents",
+				Description: "List a task's intents (units of worker work) with their state (open, running, paused, done, blocked, deleted).",
+				InputSchema: obj(map[string]any{"task_id": str("numeric task ID")}, "task_id"),
+				Annotations: ro,
+			},
+			{
+				Name:        "artex_control_intent",
+				Description: "Pause a running intent or resume a paused one. Deleting intents is not exposed.",
+				InputSchema: obj(map[string]any{
+					"task_id":   str("numeric task ID"),
+					"intent_id": str("numeric intent ID"),
+					"action":    map[string]any{"type": "string", "enum": []string{"pause", "resume"}},
+				}, "task_id", "intent_id", "action"),
+				Annotations: wr,
+			},
+			{
+				Name:        "artex_control_task",
+				Description: "Pause a running task or resume a paused one. A finished task cannot be resumed here; edit an open goal with artex_edit_goal to revive it.",
+				InputSchema: obj(map[string]any{
+					"task_id": str("numeric task ID"),
+					"action":  map[string]any{"type": "string", "enum": []string{"pause", "resume"}},
+				}, "task_id", "action"),
+				Annotations: wr,
+			},
+			{
+				Name:        "artex_list_pending_approvals",
+				Description: "List approval requests waiting for an operator (target gate and command interception), optionally for one task. Read-only: approving or denying stays human-only in the ARTEX web UI.",
+				InputSchema: obj(map[string]any{"task_id": str("optional numeric task ID filter")}),
+				Annotations: ro,
+			},
+			{
+				Name:        "artex_list_task_credentials",
+				Description: "List a task's test-account credentials. Passwords are masked by the server.",
+				InputSchema: obj(map[string]any{"task_id": str("numeric task ID")}, "task_id"),
+				Annotations: ro,
+			},
+			{
+				Name:        "artex_add_task_credential",
+				Description: "Add or update one test-account credential on a task (upserted by domain + username). An empty password asks the agent to register the account and record the password itself.",
+				InputSchema: obj(map[string]any{
+					"task_id":  str("numeric task ID"),
+					"domain":   str("host the account belongs to"),
+					"username": str("login username or email"),
+					"password": str("password; empty = agent generates"),
+					"note":     str("optional note for the agent (role, how to sign in)"),
+				}, "task_id", "domain", "username"),
+				Annotations: wr,
+			},
 		},
 	}
+}
+
+// credentialsSchema describes test accounts passed at task creation.
+var credentialsSchema = map[string]any{
+	"type":        "array",
+	"description": "optional test accounts; an empty password asks the agent to register the account",
+	"items": map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"domain":   map[string]any{"type": "string"},
+			"username": map[string]any{"type": "string"},
+			"password": map[string]any{"type": "string"},
+			"note":     map[string]any{"type": "string"},
+		},
+		"required":             []string{"domain", "username"},
+		"additionalProperties": false,
+	},
+}
+
+// interceptRulesSchema describes task-level allow/block rules.
+var interceptRulesSchema = map[string]any{
+	"type":        "array",
+	"description": "optional task-level asset rules; allow rules also enter the sandbox egress scope",
+	"items": map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"enabled": map[string]any{"type": "boolean"},
+			"action":  map[string]any{"type": "string", "enum": []string{"allow", "block"}},
+			"kind":    map[string]any{"type": "string", "enum": []string{"exact_domain", "domain_suffix", "fuzzy_domain", "exact_ip", "fuzzy_ip", "cidr", "exact_url", "fuzzy_url"}},
+			"pattern": map[string]any{"type": "string"},
+			"note":    map[string]any{"type": "string"},
+		},
+		"required":             []string{"action", "kind", "pattern"},
+		"additionalProperties": false,
+	},
+}
+
+type credentialArg struct {
+	Domain   string `json:"domain"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+	Note     string `json:"note"`
+}
+
+type interceptRuleArg struct {
+	Enabled *bool  `json:"enabled"`
+	Action  string `json:"action"`
+	Kind    string `json:"kind"`
+	Pattern string `json:"pattern"`
+	Note    string `json:"note"`
+}
+
+// ruleList normalizes rule arguments; omitted enabled means enabled.
+func ruleList(in []interceptRuleArg) []map[string]any {
+	out := make([]map[string]any, 0, len(in))
+	for _, r := range in {
+		enabled := r.Enabled == nil || *r.Enabled
+		out = append(out, map[string]any{
+			"enabled": enabled, "action": strings.TrimSpace(r.Action), "kind": strings.TrimSpace(r.Kind),
+			"pattern": strings.TrimSpace(r.Pattern), "note": strings.TrimSpace(r.Note),
+		})
+	}
+	return out
+}
+
+type taskTemplate struct {
+	ID             json.Number       `json:"id"`
+	Description    string            `json:"description"`
+	Goal           string            `json:"goal"`
+	CategoryID     *int64            `json:"category_id"`
+	InterceptRules []json.RawMessage `json:"intercept_rules"`
+}
+
+// fetchTemplate finds one template by ID in the template list (the API has no
+// single-template GET route).
+func (s *mcpServer) fetchTemplate(ctx context.Context, id string) (*taskTemplate, error) {
+	raw, err := s.client.do(ctx, http.MethodGet, "/api/task-templates", nil)
+	if err != nil {
+		return nil, err
+	}
+	var list struct {
+		Templates []taskTemplate `json:"templates"`
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&list); err != nil {
+		return nil, fmt.Errorf("decode task templates: %w", err)
+	}
+	for i := range list.Templates {
+		if list.Templates[i].ID.String() == id {
+			return &list.Templates[i], nil
+		}
+	}
+	return nil, fmt.Errorf("task template %s not found", id)
+}
+
+// taskArg decodes rawArgs and validates its task_id.
+func taskArg(rawArgs json.RawMessage) (string, error) {
+	var a struct {
+		TaskID string `json:"task_id"`
+	}
+	if err := json.Unmarshal(rawArgs, &a); err != nil {
+		return "", fmt.Errorf("invalid arguments: %w", err)
+	}
+	return validateNumericID(a.TaskID, "task_id")
 }
 
 func validateNumericID(raw, label string) (string, error) {
@@ -284,28 +500,108 @@ func (s *mcpServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 		return s.client.do(ctx, http.MethodGet, "/api/tasks/"+id, nil)
 	case "artex_create_task":
 		var a struct {
-			Name            string `json:"name"`
-			Description     string `json:"description"`
-			Goal            string `json:"goal"`
-			TaskMode        string `json:"task_mode"`
-			CoverageProfile string `json:"coverage_profile"`
+			Name            string             `json:"name"`
+			TemplateID      string             `json:"template_id"`
+			Description     string             `json:"description"`
+			Goal            string             `json:"goal"`
+			TaskMode        string             `json:"task_mode"`
+			CoverageProfile string             `json:"coverage_profile"`
+			CategoryID      *int64             `json:"category_id"`
+			Credentials     []credentialArg    `json:"credentials"`
+			InterceptRules  []interceptRuleArg `json:"intercept_rules"`
+			TimeoutMinutes  int                `json:"timeout_minutes"`
+			LLMProfileIDs   []int64            `json:"llm_profile_ids"`
+			LLMRotate       *bool              `json:"llm_rotate"`
+			SourceTaskIDs   []string           `json:"source_task_ids"`
+			TargetGate      *bool              `json:"target_gate"`
+			Turbo           *bool              `json:"turbo"`
 		}
 		if err := json.Unmarshal(rawArgs, &a); err != nil {
 			return "", fmt.Errorf("invalid arguments: %w", err)
 		}
-		if strings.TrimSpace(a.Description) == "" || strings.TrimSpace(a.Goal) == "" {
-			return "", errors.New("description and goal are required")
+		description, goal := strings.TrimSpace(a.Description), strings.TrimSpace(a.Goal)
+		categoryID := a.CategoryID
+		var rules any
+		if strings.TrimSpace(a.TemplateID) != "" {
+			tid, err := validateNumericID(a.TemplateID, "template_id")
+			if err != nil {
+				return "", err
+			}
+			tpl, err := s.fetchTemplate(ctx, tid)
+			if err != nil {
+				return "", err
+			}
+			if description == "" {
+				description = tpl.Description
+			}
+			if goal == "" {
+				goal = tpl.Goal
+			}
+			if categoryID == nil {
+				categoryID = tpl.CategoryID
+			}
+			if len(tpl.InterceptRules) > 0 {
+				rules = tpl.InterceptRules
+			}
+		}
+		if a.InterceptRules != nil {
+			rules = ruleList(a.InterceptRules)
+		}
+		if description == "" || goal == "" {
+			return "", errors.New("description and goal are required (directly or through template_id)")
+		}
+		if a.TimeoutMinutes < 0 {
+			return "", errors.New("timeout_minutes must not be negative")
+		}
+		sources := make([]string, 0, len(a.SourceTaskIDs))
+		for _, raw := range a.SourceTaskIDs {
+			id, err := validateNumericID(raw, "source_task_ids entry")
+			if err != nil {
+				return "", err
+			}
+			sources = append(sources, id)
+		}
+		for _, c := range a.Credentials {
+			if strings.TrimSpace(c.Domain) == "" || strings.TrimSpace(c.Username) == "" {
+				return "", errors.New("each credential needs a domain and a username")
+			}
 		}
 		payload := map[string]any{
 			"name":        strings.TrimSpace(a.Name),
-			"description": strings.TrimSpace(a.Description),
-			"goal":        strings.TrimSpace(a.Goal),
+			"description": description,
+			"goal":        goal,
+			// Turbo auto-accepts approvals; through this tool it must be asked for explicitly.
+			"turbo": a.Turbo != nil && *a.Turbo,
 		}
 		if m := strings.TrimSpace(a.TaskMode); m != "" {
 			payload["task_mode"] = m
 		}
 		if p := strings.TrimSpace(a.CoverageProfile); p != "" {
 			payload["coverage_profile"] = p
+		}
+		if categoryID != nil {
+			payload["category_id"] = *categoryID
+		}
+		if rules != nil {
+			payload["intercept_rules"] = rules
+		}
+		if len(a.Credentials) > 0 {
+			payload["credentials"] = a.Credentials
+		}
+		if a.TimeoutMinutes > 0 {
+			payload["timeout_seconds"] = a.TimeoutMinutes * 60
+		}
+		if len(a.LLMProfileIDs) > 0 {
+			payload["llm_profile_ids"] = a.LLMProfileIDs
+		}
+		if a.LLMRotate != nil {
+			payload["llm_rotate"] = *a.LLMRotate
+		}
+		if len(sources) > 0 {
+			payload["source_task_ids"] = sources
+		}
+		if a.TargetGate != nil {
+			payload["target_gate"] = *a.TargetGate
 		}
 		return s.client.do(ctx, http.MethodPost, "/api/tasks", payload)
 	case "artex_list_findings":
@@ -397,6 +693,181 @@ func (s *mcpServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			body["notes"] = notes
 		}
 		return s.client.do(ctx, http.MethodPost, "/api/exploration/findings/"+id+"/retests", body)
+	case "artex_list_task_templates":
+		return s.client.do(ctx, http.MethodGet, "/api/task-templates", nil)
+	case "artex_create_task_template":
+		var a struct {
+			Name           string             `json:"name"`
+			Description    string             `json:"description"`
+			Goal           string             `json:"goal"`
+			CategoryID     *int64             `json:"category_id"`
+			InterceptRules []interceptRuleArg `json:"intercept_rules"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return "", fmt.Errorf("invalid arguments: %w", err)
+		}
+		if strings.TrimSpace(a.Name) == "" || strings.TrimSpace(a.Description) == "" || strings.TrimSpace(a.Goal) == "" {
+			return "", errors.New("name, description and goal are required")
+		}
+		payload := map[string]any{
+			"name":            strings.TrimSpace(a.Name),
+			"description":     strings.TrimSpace(a.Description),
+			"goal":            strings.TrimSpace(a.Goal),
+			"intercept_rules": ruleList(a.InterceptRules),
+		}
+		if a.CategoryID != nil {
+			payload["category_id"] = *a.CategoryID
+		}
+		return s.client.do(ctx, http.MethodPost, "/api/task-templates", payload)
+	case "artex_update_task_template":
+		var a struct {
+			TemplateID     string             `json:"template_id"`
+			Name           *string            `json:"name"`
+			Description    *string            `json:"description"`
+			Goal           *string            `json:"goal"`
+			CategoryID     *int64             `json:"category_id"`
+			InterceptRules []interceptRuleArg `json:"intercept_rules"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return "", fmt.Errorf("invalid arguments: %w", err)
+		}
+		id, err := validateNumericID(a.TemplateID, "template_id")
+		if err != nil {
+			return "", err
+		}
+		// PATCH is presence-based: send only the fields the caller passed.
+		payload := map[string]any{}
+		if a.Name != nil {
+			payload["name"] = strings.TrimSpace(*a.Name)
+		}
+		if a.Description != nil {
+			payload["description"] = strings.TrimSpace(*a.Description)
+		}
+		if a.Goal != nil {
+			payload["goal"] = strings.TrimSpace(*a.Goal)
+		}
+		if a.CategoryID != nil {
+			payload["category_id"] = *a.CategoryID
+		}
+		if a.InterceptRules != nil {
+			payload["intercept_rules"] = ruleList(a.InterceptRules)
+		}
+		if len(payload) == 0 {
+			return "", errors.New("pass at least one field to change")
+		}
+		return s.client.do(ctx, http.MethodPatch, "/api/task-templates/"+id, payload)
+	case "artex_list_task_goals":
+		id, err := taskArg(rawArgs)
+		if err != nil {
+			return "", err
+		}
+		return s.client.do(ctx, http.MethodGet, "/api/tasks/"+id+"/goals", nil)
+	case "artex_edit_goal":
+		var a struct {
+			TaskID    string `json:"task_id"`
+			GoalID    string `json:"goal_id"`
+			Text      string `json:"text"`
+			VulnClass string `json:"vulnclass"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return "", fmt.Errorf("invalid arguments: %w", err)
+		}
+		tid, err := validateNumericID(a.TaskID, "task_id")
+		if err != nil {
+			return "", err
+		}
+		gid, err := validateNumericID(a.GoalID, "goal_id")
+		if err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(a.Text) == "" {
+			return "", errors.New("text is required")
+		}
+		body := map[string]any{"text": strings.TrimSpace(a.Text)}
+		if v := strings.TrimSpace(a.VulnClass); v != "" {
+			body["vulnclass"] = v
+		}
+		return s.client.do(ctx, http.MethodPatch, "/api/tasks/"+tid+"/goals/"+gid, body)
+	case "artex_list_task_intents":
+		id, err := taskArg(rawArgs)
+		if err != nil {
+			return "", err
+		}
+		return s.client.do(ctx, http.MethodGet, "/api/exploration/intents?task="+url.QueryEscape(id), nil)
+	case "artex_control_intent":
+		var a struct {
+			TaskID   string `json:"task_id"`
+			IntentID string `json:"intent_id"`
+			Action   string `json:"action"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return "", fmt.Errorf("invalid arguments: %w", err)
+		}
+		tid, err := validateNumericID(a.TaskID, "task_id")
+		if err != nil {
+			return "", err
+		}
+		iid, err := validateNumericID(a.IntentID, "intent_id")
+		if err != nil {
+			return "", err
+		}
+		if a.Action != "pause" && a.Action != "resume" {
+			return "", errors.New("action must be pause or resume")
+		}
+		return s.client.do(ctx, http.MethodPost, "/api/tasks/"+tid+"/intents/"+iid+"/control", map[string]any{"action": a.Action})
+	case "artex_control_task":
+		var a struct {
+			TaskID string `json:"task_id"`
+			Action string `json:"action"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return "", fmt.Errorf("invalid arguments: %w", err)
+		}
+		tid, err := validateNumericID(a.TaskID, "task_id")
+		if err != nil {
+			return "", err
+		}
+		if a.Action != "pause" && a.Action != "resume" {
+			return "", errors.New("action must be pause or resume")
+		}
+		return s.client.do(ctx, http.MethodPost, "/api/tasks/"+tid+"/control", map[string]any{"action": a.Action})
+	case "artex_list_pending_approvals":
+		var a struct {
+			TaskID string `json:"task_id"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return "", fmt.Errorf("invalid arguments: %w", err)
+		}
+		if strings.TrimSpace(a.TaskID) == "" {
+			return s.client.do(ctx, http.MethodGet, "/api/intercept/pending", nil)
+		}
+		id, err := validateNumericID(a.TaskID, "task_id")
+		if err != nil {
+			return "", err
+		}
+		return s.client.do(ctx, http.MethodGet, "/api/intercept/task/"+id+"?status=pending&page=1&size=100", nil)
+	case "artex_list_task_credentials":
+		id, err := taskArg(rawArgs)
+		if err != nil {
+			return "", err
+		}
+		return s.client.do(ctx, http.MethodGet, "/api/tasks/"+id+"/credentials", nil)
+	case "artex_add_task_credential":
+		var a struct {
+			TaskID string `json:"task_id"`
+			credentialArg
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return "", fmt.Errorf("invalid arguments: %w", err)
+		}
+		id, err := validateNumericID(a.TaskID, "task_id")
+		if err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(a.Domain) == "" || strings.TrimSpace(a.Username) == "" {
+			return "", errors.New("domain and username are required")
+		}
+		return s.client.do(ctx, http.MethodPost, "/api/tasks/"+id+"/credentials", a.credentialArg)
 	default:
 		return "", fmt.Errorf("unknown tool: %s", name)
 	}
