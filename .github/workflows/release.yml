@@ -224,71 +224,69 @@ jobs:
           REPO: artex/${{ matrix.name }}
         run: aws ecr describe-images --repository-name "$REPO" --image-ids "imageTag=${GITHUB_REF_NAME}" --query 'imageDetails[0].imageDigest' --output text
 
-  # ④b The stdio MCP server for external MCP clients (docs/MCP_SERVER.md), so
-  # .mcp.json can pin `docker run -i --rm <shared ECR>/artex/mcp-server:<tag>`
-  # instead of each user building the binary.
-  mcp-server-image:
+  # ④b The stdio MCP server for external MCP clients (docs/MCP_SERVER.md), published
+  # to Concourse's CodeArtifact as @concoursetech/artex-mcp-server: static binaries
+  # for five platforms behind a Node shim, run with `pnpm dlx`. The publisher role
+  # (concourse-artex-npm-publisher) trusts only this repository's v* tags.
+  mcp-server-npm:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write # GitHub OIDC for the shared ECR publisher role
+      id-token: write # GitHub OIDC for the CodeArtifact publisher role
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: AWS credentials for the shared ECR
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Build the binaries and pack
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          [ "$GITHUB_EVENT_NAME" = push ] || version="0.0.0-dryrun.${GITHUB_RUN_NUMBER}"
+          pkg=npm/artex-mcp-server
+          for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64; do
+            goos="${target%/*}"; goarch="${target#*/}"; ext=""
+            [ "$goos" = windows ] && ext=.exe
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath \
+              -ldflags="-s -w -X main.serverVersion=${version}" \
+              -o "$pkg/dist/$goos-$goarch/artex-mcp-server$ext" ./cmd/artex-mcp-server
+          done
+          (cd "$pkg" && npm version --no-git-tag-version --allow-same-version "$version" >/dev/null)
+          tgz="$RUNNER_TEMP/$(cd "$pkg" && npm pack --silent --pack-destination "$RUNNER_TEMP")"
+          tar -tvzf "$tgz"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "TGZ=$tgz" >> "$GITHUB_ENV"
+      # Run the packed bytes, not the checkout, so a missing file or executable bit fails here.
+      - name: Smoke test the package answers initialize
+        run: |
+          dir="$(mktemp -d)"
+          tar -xzf "$TGZ" -C "$dir"
+          out="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+            | XDG_CONFIG_HOME="$dir/none" ARTEX_URL=http://127.0.0.1:1 node "$dir/package/bin/artex-mcp-server.js")"
+          echo "$out"
+          grep -q "\"version\":\"${VERSION}\"" <<<"$out"
+      - name: AWS credentials for CodeArtifact
         if: github.event_name == 'push'
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
-          role-to-assume: ${{ env.ECR_PUBLISHER_ROLE }}
+          role-to-assume: arn:aws:iam::954020871891:role/concourse-artex-npm-publisher
           aws-region: us-east-1
-      - name: Log in to the shared ECR
+      # Versions are immutable in CodeArtifact: a rerun after a successful publish skips.
+      - name: Publish to CodeArtifact
         if: github.event_name == 'push'
-        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
-      # ECR tags are immutable: a rerun after a successful push skips the build
-      # instead of failing on the existing tag.
-      - name: Skip a tag already in ECR
-        id: exists
-        if: github.event_name == 'push'
-        env:
-          REPO: artex/mcp-server
+        working-directory: ${{ runner.temp }}
         run: |
-          if aws ecr describe-images --repository-name "$REPO" --image-ids "imageTag=${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "$REPO:${GITHUB_REF_NAME} is already in ECR"
+          aws codeartifact login --tool npm --domain concourse --domain-owner 954020871891 \
+            --repository packages --namespace concoursetech
+          if [ -n "$(npm view "@concoursetech/artex-mcp-server@${VERSION}" version 2>/dev/null)" ]; then
+            echo "@concoursetech/artex-mcp-server@${VERSION} is already published"
+            exit 0
           fi
-      - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        id: meta
-        with:
-          images: ${{ env.ECR_REGISTRY }}/artex/mcp-server
-          tags: |
-            type=ref,event=tag
-            type=semver,pattern={{version}}
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        if: steps.exists.outputs.skip != 'true'
-        with:
-          context: .
-          file: Dockerfile.mcp-server
-          platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name == 'push' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            ARTEX_VERSION=${{ github.ref_name }}
-          provenance: true
-          sbom: true
-      - name: Smoke test the image answers initialize
-        run: |
-          docker buildx build --load -f Dockerfile.mcp-server -t artex-mcp-server:smoke .
-          out="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
-            | docker run -i --rm -e ARTEX_URL=http://127.0.0.1:1 artex-mcp-server:smoke)"
-          echo "$out"
-          grep -q '"serverInfo"' <<<"$out"
-      - name: Verify the image is in ECR
-        if: github.event_name == 'push'
-        env:
-          REPO: artex/mcp-server
-        run: aws ecr describe-images --repository-name "$REPO" --image-ids "imageTag=${GITHUB_REF_NAME}" --query 'imageDetails[0].imageDigest' --output text
+          npm publish "$TGZ"
+          npm view "@concoursetech/artex-mcp-server@${VERSION}" version
 
   # ⑤ Multi-arch image → push to the shared ECR as artex/server (and optionally Docker Hub
   #    when DOCKERHUB_ENABLED is set to 'true' alongside DOCKERHUB_IMAGE and

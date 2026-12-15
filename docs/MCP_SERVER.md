@@ -8,40 +8,19 @@
 go build -trimpath -o artex-mcp-server ./cmd/artex-mcp-server
 ```
 
-## Run from the published image
+## Run from the published package
 
-Each release tag publishes a multi-arch image (`linux/amd64`, `linux/arm64`) to Concourse's shared ECR as `954020871891.dkr.ecr.us-east-1.amazonaws.com/artex/mcp-server:<tag>`, built from `Dockerfile.mcp-server`. Tags are immutable. Pulling needs Docker and a Concourse AWS sign-in: the `ContainerRegistryRead` permission set, which every staff account has. The `artex` server in the `concourse-deploy` plugin logs in and pulls for you. To do it by hand, add this profile to `~/.aws/config` (it reuses the `[sso-session concourse]` that the registry setup script writes), then sign in and log Docker in once:
-
-```ini
-[profile concourse-containers]
-sso_session    = concourse
-sso_account_id = 954020871891
-sso_role_name  = ContainerRegistryRead
-region         = us-east-1
-```
-
-```bash
-aws sso login --profile concourse-containers
-aws ecr get-login-password --profile concourse-containers --region us-east-1 |
-  docker login --username AWS --password-stdin 954020871891.dkr.ecr.us-east-1.amazonaws.com
-```
-
-Then pin the tag in `.mcp.json`:
+Each release tag publishes `@concoursetech/artex-mcp-server` to Concourse's npm registry (AWS CodeArtifact, `registry.onconcourse.com`): static binaries for macOS (arm64, x64), Linux (x64, arm64) and Windows (x64) behind a small Node shim, built from `npm/artex-mcp-server`. Versions are immutable. Nothing needs to be installed beyond pnpm and the Concourse registry setup (`curl -fsSL https://cdn.onconcourse.com/registry/setup.sh | sh`), whose `registry-token` helper authenticates the download. Pin the version in `.mcp.json`:
 
 ```json
 {
   "mcpServers": {
     "artex": {
       "type": "stdio",
-      "command": "docker",
-      "args": [
-        "run", "-i", "--rm",
-        "--add-host=host.docker.internal:host-gateway",
-        "-e", "ARTEX_URL", "-e", "ARTEX_TOKEN",
-        "954020871891.dkr.ecr.us-east-1.amazonaws.com/artex/mcp-server:v1.0.0"
-      ],
+      "command": "pnpm",
+      "args": ["--silent", "dlx", "@concoursetech/artex-mcp-server@0.7.5"],
       "env": {
-        "ARTEX_URL": "${ARTEX_URL:-http://host.docker.internal:28787}",
+        "ARTEX_URL": "${ARTEX_URL:-http://127.0.0.1:8787}",
         "ARTEX_TOKEN": "${ARTEX_TOKEN:-}"
       }
     }
@@ -49,7 +28,7 @@ Then pin the tag in `.mcp.json`:
 }
 ```
 
-Inside the container `127.0.0.1` is the container itself, so an ARTEX server on your machine is `http://host.docker.internal:<port>`. `--add-host=host.docker.internal:host-gateway` makes that name resolve on Linux as well as Docker Desktop. `-e NAME` without a value passes the variable through from the client's environment, so the token never appears in the arguments.
+`--silent` keeps pnpm's progress output off stdout, which is the MCP channel. The server runs as a native process, so a loopback `ARTEX_URL` reaches ARTEX on the same machine directly. The shim also reads `ARTEX_URL` and `ARTEX_TOKEN` from `~/.config/artex/mcp.env` (`KEY=value` lines, mode 600; the environment wins), for clients that start servers with a minimal environment, and defaults `ARTEX_URL` to `http://127.0.0.1:8787`.
 
 ## Configuration
 

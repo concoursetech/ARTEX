@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.7.5] - 2026-12-15
+
+### Changed
+
+- The stdio MCP server ships as the npm package `@concoursetech/artex-mcp-server` on Concourse's CodeArtifact registry instead of a container image: static binaries for five platforms behind a Node shim, run with `pnpm --silent dlx @concoursetech/artex-mcp-server@<version>` (docs/MCP_SERVER.md). It runs natively, so a loopback `ARTEX_URL` needs no `host.docker.internal` rewriting, and the registry setup's token helper authenticates the download, so no Docker login is needed. The shim reads `ARTEX_URL` and `ARTEX_TOKEN` from `~/.config/artex/mcp.env` when the environment lacks them. The release workflow publishes it through the `concourse-artex-npm-publisher` OIDC role (v* tags only) and smoke-tests the packed tarball.
+
+### Removed
+
+- `Dockerfile.mcp-server` and the `artex/mcp-server` release image (last published as v0.7.4).
+
 ## [0.7.4] - 2026-12-15
 
 ### Changed
