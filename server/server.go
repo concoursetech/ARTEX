@@ -958,7 +958,6 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "POST /api/tasks/{id}/control", perm.Authenticated, s.control)
 	s.handle(mux, "POST /api/tasks/{id}/retarget", perm.Authenticated, s.retargetTaskHandler)
 	s.handle(mux, "POST /api/tasks/{id}/extend", perm.Authenticated, s.extendTaskHandler)
-	s.handle(mux, "POST /api/tasks/{id}/budget", perm.Authenticated, s.raiseTaskBudgetHandler) // raise the per-task token/turn budget at runtime (absolute floor)
 	s.handle(mux, "PUT /api/tasks/{id}/llm", perm.Authenticated, s.updateTaskLLMProfiles)
 	s.handle(mux, "GET /api/tasks/{id}/llm/resolution", perm.Authenticated, s.taskLLMResolutionHandler)
 	s.handle(mux, "POST /api/tasks/{id}/intents/{iid}/control", perm.Authenticated, s.controlIntent)
@@ -1993,9 +1992,9 @@ type createTaskReq struct {
 	SourceTaskIDs  []string `json:"source_task_ids,omitempty"` // direct, read-only inherited source tasks
 	CompanyIDs     []int64  `json:"company_ids,omitempty"`     // links the company scope and snapshots its current assets; does not copy assets or force intent generation
 	TimeoutSeconds int      `json:"timeout_seconds"`
-	// Optional per-task run budget overrides (tokens/turns). 0/omitted = use the
-	// process-wide ARTEX_*_BUDGET_* env default for that component. Must be
-	// non-negative. Mirrors timeout_seconds; raised at runtime via POST /budget.
+	// Optional per-task run budget overrides (tokens/turns), set at task creation.
+	// 0/omitted = use the process-wide ARTEX_*_BUDGET_* env default for that
+	// component. Must be non-negative. Mirrors timeout_seconds.
 	TaskBudgetTokens     int64    `json:"task_budget_tokens,omitempty"`
 	TaskBudgetTurns      int64    `json:"task_budget_turns,omitempty"`
 	IntentBudgetTokens   int64    `json:"intent_budget_tokens,omitempty"`
@@ -5210,88 +5209,7 @@ func (s *Server) extendTaskHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// maxTaskBudgetValue bounds a single budget floor from the API, guarding against
-// absurd values (and keeping the ledger's token/turn math well clear of overflow).
+// maxTaskBudgetValue bounds a single per-task budget value from the create API,
+// guarding against absurd values (and keeping the ledger's token/turn math well
+// clear of overflow). The ::bigint casts on insert let values above int32 through.
 const maxTaskBudgetValue = int64(1) << 42 // ~4.4e12 tokens/turns, far above any real run
-
-// raiseTaskBudgetHandler raises the per-task token/turn run budget at runtime,
-// the budget sibling of extendTaskHandler. The body sets ABSOLUTE floors (raise
-// to at least N): it is idempotent and can never lower a cap. 0/omitted leaves a
-// component unchanged. It refuses a floor below the current spend plus wrap-up
-// reserve, and refuses a terminal task (revive it via the goal-edit path first).
-func (s *Server) raiseTaskBudgetHandler(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	t, ok := s.m.Task(id)
-	if !ok {
-		writeErr(w, 404, "task not found")
-		return
-	}
-	var req struct {
-		TaskBudgetTokens   int64 `json:"task_budget_tokens"`
-		TaskBudgetTurns    int64 `json:"task_budget_turns"`
-		IntentBudgetTokens int64 `json:"intent_budget_tokens"`
-		IntentBudgetTurns  int64 `json:"intent_budget_turns"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	for _, v := range []int64{req.TaskBudgetTokens, req.TaskBudgetTurns, req.IntentBudgetTokens, req.IntentBudgetTurns} {
-		if v < 0 || v > maxTaskBudgetValue {
-			writeErr(w, 400, fmt.Sprintf("budget values must be between 0 and %d (0 = leave that component unchanged)", maxTaskBudgetValue))
-			return
-		}
-	}
-	if req.TaskBudgetTokens == 0 && req.TaskBudgetTurns == 0 && req.IntentBudgetTokens == 0 && req.IntentBudgetTurns == 0 {
-		writeErr(w, 400, "at least one of task_budget_tokens, task_budget_turns, intent_budget_tokens, intent_budget_turns must be positive")
-		return
-	}
-	if isTerminalStatus(s.resolvedTaskStatus(t)) {
-		writeErr(w, 409, "cannot raise the budget of a terminal task; revive it first (edit its goals) and then raise the budget")
-		return
-	}
-	if s.engine != nil {
-		if !s.engine.beginTaskOperation(id) {
-			writeErr(w, 409, "task is being deleted")
-			return
-		}
-		defer s.engine.decInflight(id)
-	}
-	floors := agent.BudgetFloors{
-		TaskTokens: req.TaskBudgetTokens, TaskTurns: req.TaskBudgetTurns,
-		IntentTokens: req.IntentBudgetTokens, IntentTurns: req.IntentBudgetTurns,
-	}
-	// One serialized, coordinated update (Engine.RaiseTaskBudgetCoordinated): under
-	// the task's settleLock it checks terminal state, atomically validates+applies
-	// the floors to the live ledger, persists the EFFECTIVE absolute caps (rolling
-	// the ledger back if the write fails), and supersedes any in-flight budget
-	// settle. There is therefore no path that returns 200 while the live ledger and
-	// the stored overrides disagree, and no spend, settlement or terminal transition
-	// can interleave to desync them (findings #1/#2/#8). The early terminal check
-	// above is a fast reject; the authoritative one is inside the settle boundary.
-	if s.engine == nil {
-		writeErr(w, 500, "budget engine unavailable")
-		return
-	}
-	stored, changed, code, err := s.engine.RaiseTaskBudgetCoordinated(t, floors)
-	if code != 0 {
-		writeErr(w, code, err.Error())
-		return
-	}
-	if changed {
-		s.engine.emitActivity(t, db.Activity{
-			Worker: "system",
-			Kind:   "text",
-			Summary: fmt.Sprintf("Task budget raised to tokens=%d turns=%d (intent tokens=%d turns=%d); 0 = env default",
-				stored.TaskTokens, stored.TaskTurns, stored.IntentTokens, stored.IntentTurns),
-		})
-	}
-	t.Notify()
-	writeJSON(w, 200, map[string]any{
-		"id":                   id,
-		"task_budget_tokens":   stored.TaskTokens,
-		"task_budget_turns":    stored.TaskTurns,
-		"intent_budget_tokens": stored.IntentTokens,
-		"intent_budget_turns":  stored.IntentTurns,
-	})
-}

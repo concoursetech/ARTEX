@@ -44,9 +44,9 @@ type Task struct {
 	CompletedAt   *time.Time `json:"completed_at,omitempty"` // when it entered a terminal state (done/failed/timeout); nil for non-terminal
 	// Task-level timeout (see the task-level timeout and wrap-up design doc).
 	TimeoutSeconds int `json:"timeout_seconds"` // 0=no time limit
-	// Optional per-task run budget overrides (see agent/budget.go). 0 = use the
-	// process-wide ARTEX_*_BUDGET_* env default for that component. Raised at
-	// runtime (absolute floor, never lowered) via POST /api/tasks/{id}/budget.
+	// Optional per-task run budget overrides (see agent/budget.go), set at task
+	// creation. 0 = use the process-wide ARTEX_*_BUDGET_* env default for that
+	// component. Write-once at creation (not mutated at runtime).
 	TaskBudgetTokens   int64      `json:"task_budget_tokens"`
 	TaskBudgetTurns    int64      `json:"task_budget_turns"`
 	IntentBudgetTokens int64      `json:"intent_budget_tokens"`
@@ -995,44 +995,4 @@ UPDATE tasks
  WHERE id = $1 AND deleted_at IS NULL
  RETURNING timeout_seconds, deadline_at`, id, addSeconds).Scan(&timeoutSeconds, &deadline)
 	return timeoutSeconds, deadline, err
-}
-
-// TaskBudget is a task's stored per-task run budget overrides (0 = env default
-// for that component).
-type TaskBudget struct {
-	TaskTokens, TaskTurns, IntentTokens, IntentTurns int64
-}
-
-// RaiseTaskBudget raises a task's stored per-task budget overrides to the given
-// absolute floors: for each component a positive floor sets it to the greater of
-// the existing stored value and the floor (never lowered), and 0 leaves it
-// unchanged. The stored value is the per-task override read back when the ledger
-// is (re)built; NULL/0 still falls back to the env default. Returns the resulting
-// stored overrides.
-//
-// Callers MUST pass the EFFECTIVE absolute caps (agent.OverridesFor), not the raw
-// request floors: a component at or below its env-inherited cap is passed as 0 so it
-// stays inherited (NULL) here, rather than being stored as a smaller explicit
-// override that a reload would then enforce in place of the env default. Since an
-// effective cap is never below the override it was seeded from, the GREATEST keeps
-// the write idempotent and never lowers while still yielding exactly the effective
-// cap, so the stored overrides equal the live ledger after the call.
-//
-// The UPDATE excludes terminal tasks (status NOT IN done/failed/timeout), mirroring
-// SetTerminalStatusGuarded: a task that went terminal after the caller's in-memory
-// check matches no row, so Scan returns sql.ErrNoRows and the caller refuses the
-// raise instead of persisting a change to a finished task.
-func (d *DB) RaiseTaskBudget(id int64, floors TaskBudget) (TaskBudget, error) {
-	var out TaskBudget
-	err := d.QueryRow(`
-UPDATE tasks
-   SET task_budget_tokens   = NULLIF(GREATEST(COALESCE(task_budget_tokens,0),   $2), 0),
-       task_budget_turns    = NULLIF(GREATEST(COALESCE(task_budget_turns,0),    $3), 0),
-       intent_budget_tokens = NULLIF(GREATEST(COALESCE(intent_budget_tokens,0), $4), 0),
-       intent_budget_turns  = NULLIF(GREATEST(COALESCE(intent_budget_turns,0),  $5), 0)
- WHERE id = $1 AND deleted_at IS NULL AND status NOT IN ('done','failed','timeout')
- RETURNING COALESCE(task_budget_tokens,0), COALESCE(task_budget_turns,0), COALESCE(intent_budget_tokens,0), COALESCE(intent_budget_turns,0)`,
-		id, floors.TaskTokens, floors.TaskTurns, floors.IntentTokens, floors.IntentTurns).
-		Scan(&out.TaskTokens, &out.TaskTurns, &out.IntentTokens, &out.IntentTurns)
-	return out, err
 }

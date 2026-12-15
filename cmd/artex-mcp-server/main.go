@@ -363,20 +363,8 @@ func newMCPServer(client *apiClient) *mcpServer {
 				Annotations: wr,
 			},
 			{
-				Name:        "artex_set_task_budget",
-				Description: "Raise a task's per-task token/turn run budget at runtime. Values are absolute floors (raise to at least N): the budget is never lowered, and 0/omitted leaves that component unchanged. At least one component must be positive. Refused if a floor is below the task's current spend plus wrap-up reserve, or the task is terminal.",
-				InputSchema: obj(map[string]any{
-					"task_id":              str("numeric task ID"),
-					"task_budget_tokens":   map[string]any{"type": "integer", "minimum": 0, "description": "task-level token budget floor; 0/omitted = unchanged"},
-					"task_budget_turns":    map[string]any{"type": "integer", "minimum": 0, "description": "task-level turn (metered LLM call) budget floor; 0/omitted = unchanged"},
-					"intent_budget_tokens": map[string]any{"type": "integer", "minimum": 0, "description": "per-worker-run token budget floor; 0/omitted = unchanged"},
-					"intent_budget_turns":  map[string]any{"type": "integer", "minimum": 0, "description": "per-worker-run turn budget floor; 0/omitted = unchanged"},
-				}, "task_id"),
-				Annotations: wr,
-			},
-			{
 				Name:        "artex_extend_task_timeout",
-				Description: "Extend a task's wall-clock timeout by adding seconds to its remaining budget (the runtime sibling of the token/turn budget). The task must be non-terminal and already have a timeout configured.",
+				Description: "Extend a task's wall-clock timeout by adding seconds to its remaining timeout budget. The task must be non-terminal and already have a timeout configured.",
 				InputSchema: obj(map[string]any{
 					"task_id": str("numeric task ID"),
 					"seconds": map[string]any{"type": "integer", "minimum": 1, "maximum": 3600, "description": "seconds to add to the task timeout budget (1-3600)"},
@@ -892,39 +880,6 @@ func (s *mcpServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			return "", errors.New("domain and username are required")
 		}
 		return s.client.do(ctx, http.MethodPost, "/api/tasks/"+id+"/credentials", a.credentialArg)
-	case "artex_set_task_budget":
-		var a struct {
-			TaskID             string `json:"task_id"`
-			TaskBudgetTokens   int64  `json:"task_budget_tokens"`
-			TaskBudgetTurns    int64  `json:"task_budget_turns"`
-			IntentBudgetTokens int64  `json:"intent_budget_tokens"`
-			IntentBudgetTurns  int64  `json:"intent_budget_turns"`
-		}
-		if err := json.Unmarshal(rawArgs, &a); err != nil {
-			return "", fmt.Errorf("invalid arguments: %w", err)
-		}
-		id, err := validateNumericID(a.TaskID, "task_id")
-		if err != nil {
-			return "", err
-		}
-		payload := map[string]any{}
-		for k, v := range map[string]int64{
-			"task_budget_tokens":   a.TaskBudgetTokens,
-			"task_budget_turns":    a.TaskBudgetTurns,
-			"intent_budget_tokens": a.IntentBudgetTokens,
-			"intent_budget_turns":  a.IntentBudgetTurns,
-		} {
-			if v < 0 {
-				return "", fmt.Errorf("invalid %s: must be a non-negative integer", k)
-			}
-			if v > 0 {
-				payload[k] = v
-			}
-		}
-		if len(payload) == 0 {
-			return "", errors.New("at least one of task_budget_tokens, task_budget_turns, intent_budget_tokens, intent_budget_turns must be positive")
-		}
-		return s.client.do(ctx, http.MethodPost, "/api/tasks/"+id+"/budget", payload)
 	case "artex_extend_task_timeout":
 		var a struct {
 			TaskID  string `json:"task_id"`

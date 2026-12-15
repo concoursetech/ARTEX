@@ -156,18 +156,12 @@ type Engine struct {
 	plannerRound sync.Map // taskID -> int, planner round counter (for UI round separators)
 
 	// Task-level timeout (see docs/task-timeout-and-settle-design.md):
-	settling sync.Map // taskID -> settleState, the task has entered the settlement sequence (stop dispatching/claiming intents); absent = not settling
-	// settleSeq hands each settle a unique generation; settleMu makes a budget
-	// raise's supersede (clear settling + bump) atomic with a settle's terminal
-	// commit, so a sufficient raise fences an in-flight BUDGET settle before it can
-	// mark the task timed out (and never disturbs a DEADLINE settle). See engine_timeout.go.
-	settleSeq    atomic.Uint64
-	settleMu     sync.Map // taskID -> *sync.Mutex, guards the settle terminal commit vs a budget raise's supersede
+	settling     sync.Map // taskID -> bool, the task has entered the settlement sequence (stop dispatching/claiming intents)
 	deadline     sync.Map // taskID -> int64 unix, absolute deadline (stamped on first run; 0/missing = no limit)
 	stamped      sync.Map // taskID -> bool, whether first_run_at has been stamped (once per process)
 	inflight     sync.Map // taskID -> *int64, count of in-flight planner.Plan + worker.Execute (for drain)
 	coordStarted sync.Map // taskID -> bool, whether the deadline coordinator has started (deduplicated across Run/reload)
-	budgets      sync.Map // taskID -> *agent.BudgetLedger, run budget meter (always live per task; Unlimited = never gates; see engine_budget.go)
+	budgets      sync.Map // taskID -> *agent.BudgetLedger, run budget meter (nil = no budget configured; see engine_budget.go)
 
 	// resolve returns a task's dedicated planner/worker (wired by the server as the
 	// authoritative task-router). nil,nil means this task is deliberately unavailable
@@ -439,7 +433,6 @@ func (e *Engine) StopTask(taskID string) {
 	e.dropCnt.Delete(taskID)
 	e.plannerRound.Delete(taskID)
 	e.settling.Delete(taskID)
-	e.settleMu.Delete(taskID)
 	e.deadline.Delete(taskID)
 	e.stamped.Delete(taskID)
 	e.inflight.Delete(taskID)

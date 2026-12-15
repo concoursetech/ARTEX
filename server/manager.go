@@ -69,9 +69,9 @@ type Task struct {
 	Status            string  `json:"status"` // persisted lifecycle status (done/failed/timeout are terminal; empty/other is derived from runtime state)
 	// Task-level timeout (see docs/task-timeout-and-settle-design.md). DeadlineAt/FirstRunAt are unix seconds, 0 = unset/not yet run.
 	TimeoutSeconds int `json:"timeout_seconds"`
-	// Optional per-task run budget overrides (see agent/budget.go). 0 = use the
-	// process-wide ARTEX_*_BUDGET_* env default for that component. Raised at
-	// runtime (absolute floor, never lowered) via POST /api/tasks/{id}/budget.
+	// Optional per-task run budget overrides (see agent/budget.go), set at task
+	// creation. 0 = use the process-wide ARTEX_*_BUDGET_* env default for that
+	// component. Write-once at creation (not mutated at runtime).
 	TaskBudgetTokens     int64                  `json:"task_budget_tokens"`
 	TaskBudgetTurns      int64                  `json:"task_budget_turns"`
 	IntentBudgetTokens   int64                  `json:"intent_budget_tokens"`
@@ -89,11 +89,6 @@ type Task struct {
 	TargetGuard          *guard.Guard           `json:"-"` // planner and main-agent hooks: target gate only
 	notify               chan struct{}
 	lifecycleMu          sync.RWMutex
-	// budgetMu guards the four per-task budget override fields above after the task
-	// is published, so a multi-component runtime raise (which writes them under this
-	// lock) cannot be read as a mixed old/new view by the detail DTO or by ledger
-	// initialization. Use BudgetSnapshot / setBudgetOverrides, not the fields directly.
-	budgetMu sync.RWMutex
 	// Protected by Server.concMu until a local pause finishes cleanup and persistence.
 	localPauseIncomplete bool
 	llmMu                sync.RWMutex
@@ -149,42 +144,6 @@ func (t *Task) lifecycleSnapshot() taskLifecycleState {
 	t.lifecycleMu.RLock()
 	defer t.lifecycleMu.RUnlock()
 	return t.lifecycleSnapshotLocked()
-}
-
-// TaskBudgetSnapshot is a consistent read of a task's four per-task budget
-// overrides (0 = inherit the env default for that component).
-type TaskBudgetSnapshot struct {
-	TaskTokens, TaskTurns, IntentTokens, IntentTurns int64
-}
-
-// BudgetSnapshot reads the four per-task budget overrides atomically, so a
-// concurrent multi-component raise cannot be observed half-applied.
-func (t *Task) BudgetSnapshot() TaskBudgetSnapshot {
-	if t == nil {
-		return TaskBudgetSnapshot{}
-	}
-	t.budgetMu.RLock()
-	defer t.budgetMu.RUnlock()
-	return TaskBudgetSnapshot{
-		TaskTokens:   t.TaskBudgetTokens,
-		TaskTurns:    t.TaskBudgetTurns,
-		IntentTokens: t.IntentBudgetTokens,
-		IntentTurns:  t.IntentBudgetTurns,
-	}
-}
-
-// setBudgetOverrides writes the four per-task budget overrides atomically under
-// budgetMu, so BudgetSnapshot readers never see a mixed old/new view.
-func (t *Task) setBudgetOverrides(b pgdb.TaskBudget) {
-	if t == nil {
-		return
-	}
-	t.budgetMu.Lock()
-	defer t.budgetMu.Unlock()
-	t.TaskBudgetTokens = b.TaskTokens
-	t.TaskBudgetTurns = b.TaskTurns
-	t.IntentBudgetTokens = b.IntentTokens
-	t.IntentBudgetTurns = b.IntentTurns
 }
 
 func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
@@ -2581,29 +2540,4 @@ func (m *Manager) ExtendTaskTimeout(id string, addSeconds int) (int, int64, erro
 	}
 	m.mu.Unlock()
 	return newTimeout, dlUnix, nil
-}
-
-// RaiseTaskBudget raises a task's stored per-task run budget overrides to the
-// given absolute floors (never lowered; 0 leaves a component unchanged) and
-// updates the live Task so the detail DTO reflects the new values. Returns the
-// resulting stored overrides. The engine's in-memory ledger is updated
-// separately (Engine.RaiseTaskBudget).
-func (m *Manager) RaiseTaskBudget(id string, floors pgdb.TaskBudget) (pgdb.TaskBudget, error) {
-	m.taskStateMu.Lock()
-	defer m.taskStateMu.Unlock()
-	n, err := strconv.ParseInt(id, 10, 64)
-	if err != nil {
-		return pgdb.TaskBudget{}, err
-	}
-	out, err := m.pg.RaiseTaskBudget(n, floors)
-	if err != nil {
-		return pgdb.TaskBudget{}, err
-	}
-	m.mu.Lock()
-	t := m.tasks[id]
-	m.mu.Unlock()
-	// Write the live overrides atomically under the task's budgetMu (not m.mu) so
-	// the detail DTO and ledger init read a consistent snapshot of all four fields.
-	t.setBudgetOverrides(out)
-	return out, nil
 }
