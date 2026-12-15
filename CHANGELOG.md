@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.7.6] - 2026-12-15
+
+### Fixed
+
+- Release images no longer get a `latest` tag. `docker/metadata-action` adds one for semver tags by default, and because ECR tags are immutable the v0.7.5 release failed when it tried to overwrite the `latest` that v0.7.4 created, so v0.7.5 has no server, runner or worker image and no GitHub Release (its npm package was published). Images are tagged `vX.Y.Z` and `X.Y.Z` only.
+
 ## [0.7.5] - 2026-12-15
 
 ### Changed
