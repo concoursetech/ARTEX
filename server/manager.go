@@ -68,7 +68,14 @@ type Task struct {
 	CompanyIDs        []int64 `json:"company_ids,omitempty"`
 	Status            string  `json:"status"` // persisted lifecycle status (done/failed/timeout are terminal; empty/other is derived from runtime state)
 	// Task-level timeout (see docs/task-timeout-and-settle-design.md). DeadlineAt/FirstRunAt are unix seconds, 0 = unset/not yet run.
-	TimeoutSeconds       int                    `json:"timeout_seconds"`
+	TimeoutSeconds int `json:"timeout_seconds"`
+	// Optional per-task run budget overrides (see agent/budget.go). 0 = use the
+	// process-wide ARTEX_*_BUDGET_* env default for that component. Raised at
+	// runtime (absolute floor, never lowered) via POST /api/tasks/{id}/budget.
+	TaskBudgetTokens     int64                  `json:"task_budget_tokens"`
+	TaskBudgetTurns      int64                  `json:"task_budget_turns"`
+	IntentBudgetTokens   int64                  `json:"intent_budget_tokens"`
+	IntentBudgetTurns    int64                  `json:"intent_budget_turns"`
 	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner heartbeat trigger interval (seconds)
 	PlanQuietMode        bool                   `json:"plan_quiet_mode"`        // planner quiet-mode switch (#86), editable mid-run
 	CoverageEnabled      bool                   `json:"coverage_enabled"`       // asset coverage feature switch (fixed at creation, on by default)
@@ -1231,6 +1238,10 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		SourceTaskIDs:  append([]int64(nil), pt.SourceTaskIDs...),
 		CompanyIDs:     append([]int64(nil), pt.CompanyIDs...),
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
+		TaskBudgetTokens:    pt.TaskBudgetTokens,
+		TaskBudgetTurns:     pt.TaskBudgetTurns,
+		IntentBudgetTokens:  pt.IntentBudgetTokens,
+		IntentBudgetTurns:   pt.IntentBudgetTurns,
 		PlanQuietMode:       pt.PlanQuietMode,
 		CoverageEnabled:     pt.CoverageEnabled,
 		TaskMode:            pt.TaskMode,
@@ -2529,4 +2540,31 @@ func (m *Manager) ExtendTaskTimeout(id string, addSeconds int) (int, int64, erro
 	}
 	m.mu.Unlock()
 	return newTimeout, dlUnix, nil
+}
+
+// RaiseTaskBudget raises a task's stored per-task run budget overrides to the
+// given absolute floors (never lowered; 0 leaves a component unchanged) and
+// updates the live Task so the detail DTO reflects the new values. Returns the
+// resulting stored overrides. The engine's in-memory ledger is updated
+// separately (Engine.RaiseTaskBudget).
+func (m *Manager) RaiseTaskBudget(id string, floors pgdb.TaskBudget) (pgdb.TaskBudget, error) {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return pgdb.TaskBudget{}, err
+	}
+	out, err := m.pg.RaiseTaskBudget(n, floors)
+	if err != nil {
+		return pgdb.TaskBudget{}, err
+	}
+	m.mu.Lock()
+	if t := m.tasks[id]; t != nil {
+		t.TaskBudgetTokens = out.TaskTokens
+		t.TaskBudgetTurns = out.TaskTurns
+		t.IntentBudgetTokens = out.IntentTokens
+		t.IntentBudgetTurns = out.IntentTurns
+	}
+	m.mu.Unlock()
+	return out, nil
 }

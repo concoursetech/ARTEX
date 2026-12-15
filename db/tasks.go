@@ -43,9 +43,16 @@ type Task struct {
 	CreatedAt     time.Time  `json:"created_at"`
 	CompletedAt   *time.Time `json:"completed_at,omitempty"` // when it entered a terminal state (done/failed/timeout); nil for non-terminal
 	// Task-level timeout (see the task-level timeout and wrap-up design doc).
-	TimeoutSeconds int        `json:"timeout_seconds"`        // 0=no time limit
-	FirstRunAt     *time.Time `json:"first_run_at,omitempty"` // when it first actually started running (not created_at); nil=not yet run
-	DeadlineAt     *time.Time `json:"deadline_at,omitempty"`  // = first_run_at + timeout_seconds, shifted forward by paused intervals on resume; nil=unlimited or not yet run
+	TimeoutSeconds int `json:"timeout_seconds"` // 0=no time limit
+	// Optional per-task run budget overrides (see agent/budget.go). 0 = use the
+	// process-wide ARTEX_*_BUDGET_* env default for that component. Raised at
+	// runtime (absolute floor, never lowered) via POST /api/tasks/{id}/budget.
+	TaskBudgetTokens   int64      `json:"task_budget_tokens"`
+	TaskBudgetTurns    int64      `json:"task_budget_turns"`
+	IntentBudgetTokens int64      `json:"intent_budget_tokens"`
+	IntentBudgetTurns  int64      `json:"intent_budget_turns"`
+	FirstRunAt         *time.Time `json:"first_run_at,omitempty"` // when it first actually started running (not created_at); nil=not yet run
+	DeadlineAt         *time.Time `json:"deadline_at,omitempty"`  // = first_run_at + timeout_seconds, shifted forward by paused intervals on resume; nil=unlimited or not yet run
 	// planner heartbeat trigger interval (seconds): when this much time has passed since the
 	// last plan round ended / the task started, with no trigger in between → trigger a round.
 	// Floor = default = 300 (5min); anything lower is raised to 300 (normalized in CreateTask). See docs/planner-trigger-impl-plan.md
@@ -167,12 +174,18 @@ func (d *DB) CreateTask(description, goal string, llmProfileID *int64, timeoutSe
 // TaskCreateOptions contains the task data that must be committed atomically
 // with the task/exploration row.
 type TaskCreateOptions struct {
-	Name                 string // optional task name; empty=unnamed
-	CategoryID           *int64
-	SourceTaskIDs        []int64
-	CompanyIDs           []int64
-	LLMProfileIDs        []int64
-	TimeoutSeconds       int
+	Name           string // optional task name; empty=unnamed
+	CategoryID     *int64
+	SourceTaskIDs  []int64
+	CompanyIDs     []int64
+	LLMProfileIDs  []int64
+	TimeoutSeconds int
+	// Optional per-task run budget overrides (0 = use the ARTEX_*_BUDGET_* env
+	// default for that component). Validated non-negative by the caller.
+	TaskBudgetTokens     int64
+	TaskBudgetTurns      int64
+	IntentBudgetTokens   int64
+	IntentBudgetTurns    int64
 	PlanHeartbeatSeconds int
 	// PlanQuietMode is the per-task quiet-mode switch; nil = default on (#86).
 	PlanQuietMode *bool
@@ -257,6 +270,12 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 	if opts.TimeoutSeconds < 0 {
 		opts.TimeoutSeconds = 0
 	}
+	// Per-task budget overrides are non-negative; a negative value is clamped to
+	// 0 (= env default for that component), same as the timeout above.
+	opts.TaskBudgetTokens = max(opts.TaskBudgetTokens, 0)
+	opts.TaskBudgetTurns = max(opts.TaskBudgetTurns, 0)
+	opts.IntentBudgetTokens = max(opts.IntentBudgetTokens, 0)
+	opts.IntentBudgetTurns = max(opts.IntentBudgetTurns, 0)
 	opts.PlanHeartbeatSeconds = normalizeHeartbeat(opts.PlanHeartbeatSeconds)
 	taskMode, coverageProfile, coverageRiskClasses, err := NormalizeTaskModeAndCoverage(opts.TaskMode, opts.CoverageProfile, opts.CoverageRiskClasses)
 	if err != nil {
@@ -299,6 +318,10 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		SourceTaskIDs:  append([]int64(nil), opts.SourceTaskIDs...),
 		CompanyIDs:     append([]int64(nil), opts.CompanyIDs...),
 		TimeoutSeconds: opts.TimeoutSeconds, PlanHeartbeatSeconds: opts.PlanHeartbeatSeconds,
+		TaskBudgetTokens:    opts.TaskBudgetTokens,
+		TaskBudgetTurns:     opts.TaskBudgetTurns,
+		IntentBudgetTokens:  opts.IntentBudgetTokens,
+		IntentBudgetTurns:   opts.IntentBudgetTurns,
 		PlanQuietMode:       quietMode,
 		CoverageEnabled:     coverageEnabled,
 		TaskMode:            taskMode,
@@ -319,9 +342,9 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		t.TargetGate = hasScope
 	}
 	if err := tx.QueryRow(`
-INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, plan_quiet_mode, coverage_enabled, llm_rotate, target_gate, target_gate_opt_out, task_mode, coverage_profile, coverage_risk_classes, turbo)
-VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
-RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, quietMode, coverageEnabled, rotate, t.TargetGate, targetGateOptOut, taskMode, coverageProfile, string(riskClassesJSON), opts.Turbo).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
+INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, task_budget_tokens, task_budget_turns, intent_budget_tokens, intent_budget_turns, plan_heartbeat_seconds, plan_quiet_mode, coverage_enabled, llm_rotate, target_gate, target_gate_opt_out, task_mode, coverage_profile, coverage_risk_classes, turbo)
+VALUES ($1,$2,$3,$4,$5,$6,$6,$7,NULLIF($18,0),NULLIF($19,0),NULLIF($20,0),NULLIF($21,0),$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, quietMode, coverageEnabled, rotate, t.TargetGate, targetGateOptOut, taskMode, coverageProfile, string(riskClassesJSON), opts.Turbo, opts.TaskBudgetTokens, opts.TaskBudgetTurns, opts.IntentBudgetTokens, opts.IntentBudgetTurns).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
 		return nil, err
 	}
 	t.Turbo = opts.Turbo
@@ -533,12 +556,12 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 
 const taskCols = `id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
-description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(plan_quiet_mode,true), COALESCE(coverage_enabled,true), COALESCE(llm_rotate,false), first_run_at, deadline_at, target_gate, COALESCE(task_mode,'goal'), COALESCE(coverage_profile,''), COALESCE(coverage_risk_classes,'[]'::jsonb), turbo`
+description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(task_budget_tokens,0), COALESCE(task_budget_turns,0), COALESCE(intent_budget_tokens,0), COALESCE(intent_budget_turns,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(plan_quiet_mode,true), COALESCE(coverage_enabled,true), COALESCE(llm_rotate,false), first_run_at, deadline_at, target_gate, COALESCE(task_mode,'goal'), COALESCE(coverage_profile,''), COALESCE(coverage_risk_classes,'[]'::jsonb), turbo`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
 	var rawRiskClasses []byte
-	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.PlanQuietMode, &t.CoverageEnabled, &t.LLMRotate, &t.FirstRunAt, &t.DeadlineAt, &t.TargetGate, &t.TaskMode, &t.CoverageProfile, &rawRiskClasses, &t.Turbo); err != nil {
+	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.TaskBudgetTokens, &t.TaskBudgetTurns, &t.IntentBudgetTokens, &t.IntentBudgetTurns, &t.PlanHeartbeatSeconds, &t.PlanQuietMode, &t.CoverageEnabled, &t.LLMRotate, &t.FirstRunAt, &t.DeadlineAt, &t.TargetGate, &t.TaskMode, &t.CoverageProfile, &rawRiskClasses, &t.Turbo); err != nil {
 		return nil, err
 	}
 	if len(rawRiskClasses) > 0 {
@@ -972,4 +995,31 @@ UPDATE tasks
  WHERE id = $1 AND deleted_at IS NULL
  RETURNING timeout_seconds, deadline_at`, id, addSeconds).Scan(&timeoutSeconds, &deadline)
 	return timeoutSeconds, deadline, err
+}
+
+// TaskBudget is a task's stored per-task run budget overrides (0 = env default
+// for that component).
+type TaskBudget struct {
+	TaskTokens, TaskTurns, IntentTokens, IntentTurns int64
+}
+
+// RaiseTaskBudget raises a task's stored per-task budget overrides to the given
+// absolute floors: for each component a positive floor sets it to the greater of
+// the existing stored value and the floor (never lowered), and 0 leaves it
+// unchanged. The stored value is the per-task override read back when the ledger
+// is (re)built; NULL/0 still falls back to the env default. Returns the resulting
+// stored overrides.
+func (d *DB) RaiseTaskBudget(id int64, floors TaskBudget) (TaskBudget, error) {
+	var out TaskBudget
+	err := d.QueryRow(`
+UPDATE tasks
+   SET task_budget_tokens   = NULLIF(GREATEST(COALESCE(task_budget_tokens,0),   $2), 0),
+       task_budget_turns    = NULLIF(GREATEST(COALESCE(task_budget_turns,0),    $3), 0),
+       intent_budget_tokens = NULLIF(GREATEST(COALESCE(intent_budget_tokens,0), $4), 0),
+       intent_budget_turns  = NULLIF(GREATEST(COALESCE(intent_budget_turns,0),  $5), 0)
+ WHERE id = $1 AND deleted_at IS NULL
+ RETURNING COALESCE(task_budget_tokens,0), COALESCE(task_budget_turns,0), COALESCE(intent_budget_tokens,0), COALESCE(intent_budget_turns,0)`,
+		id, floors.TaskTokens, floors.TaskTurns, floors.IntentTokens, floors.IntentTurns).
+		Scan(&out.TaskTokens, &out.TaskTurns, &out.IntentTokens, &out.IntentTurns)
+	return out, err
 }

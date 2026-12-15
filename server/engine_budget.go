@@ -18,7 +18,7 @@ func (e *Engine) budgetFor(taskID string) (*agent.BudgetLedger, error) {
 	if v, ok := e.budgets.Load(taskID); ok {
 		return v.(*agent.BudgetLedger), nil
 	}
-	created := agent.NewBudgetLedger(agent.BudgetsFromEnv())
+	created := agent.NewBudgetLedger(agent.BudgetsFor(e.taskBudgetConfig(taskID)))
 	if err := e.seedBudget(taskID, created); err != nil {
 		// Leave the cache empty so a later successful read can restore the total.
 		log.Printf("[budget] task %s: %v", taskID, err)
@@ -26,6 +26,86 @@ func (e *Engine) budgetFor(taskID string) (*agent.BudgetLedger, error) {
 	}
 	v, _ := e.budgets.LoadOrStore(taskID, created)
 	return v.(*agent.BudgetLedger), nil
+}
+
+// taskBudgetConfig returns the task's per-task budget overrides, each 0 meaning
+// "use the env default for that component" (BudgetsFor). It falls back to an
+// all-zero config (pure env, identical to today) when the task is not resolvable:
+// no manager, or a task that is not registered (e.g. unit tests that construct a
+// bare *Task and meter it directly).
+func (e *Engine) taskBudgetConfig(taskID string) agent.TaskBudgetConfig {
+	if e == nil || e.m == nil {
+		return agent.TaskBudgetConfig{}
+	}
+	t, ok := e.m.Task(taskID)
+	if !ok || t == nil {
+		return agent.TaskBudgetConfig{}
+	}
+	return agent.TaskBudgetConfig{
+		TaskTokens:   t.TaskBudgetTokens,
+		TaskTurns:    t.TaskBudgetTurns,
+		IntentTokens: t.IntentBudgetTokens,
+		IntentTurns:  t.IntentBudgetTurns,
+	}
+}
+
+// RaiseTaskBudget raises the task's live budget ledger caps to the given absolute
+// floors and clears any budget-induced forced wrap-up, so a settling-but-not-yet-
+// terminal task can dispatch workers and plan again (mirrors the timeout revival
+// clearing settle state). It builds a ledger when the task had no budget before
+// (env unset and no prior per-task override). It rejects a floor below the
+// current spend plus wrap-up reserve. The caller persists the new per-task budget
+// to the DB; this updates the in-memory ledger that enforces it.
+func (e *Engine) RaiseTaskBudget(t *Task, floors agent.BudgetFloors) error {
+	if e == nil || t == nil {
+		return nil
+	}
+	l, err := e.budgetFor(t.ID)
+	if err != nil {
+		return err
+	}
+	if l == nil {
+		// No budget was configured. Build one from the floors (0 floors stay the
+		// env default / Unlimited) and seed its spend from llm_usage so prior spend
+		// still counts. Validate before caching so a rejected raise changes nothing.
+		created := agent.NewBudgetLedger(agent.BudgetsFor(agent.TaskBudgetConfig{
+			TaskTokens: floors.TaskTokens, TaskTurns: floors.TaskTurns,
+			IntentTokens: floors.IntentTokens, IntentTurns: floors.IntentTurns,
+		}))
+		if created == nil {
+			return nil // all floors zero and no env budget → still no budget
+		}
+		if err := e.seedBudget(t.ID, created); err != nil {
+			return err
+		}
+		if _, err := created.Raise(floors); err != nil {
+			return err
+		}
+		e.budgets.Store(t.ID, created)
+		e.clearBudgetSettle(t)
+		return nil
+	}
+	changed, err := l.Raise(floors)
+	if err != nil {
+		return err
+	}
+	if changed {
+		e.clearBudgetSettle(t)
+	}
+	return nil
+}
+
+// clearBudgetSettle lifts a budget-induced forced wrap-up on a NON-terminal task:
+// it clears the settling flag so the planner and workers leave their drop-wakeups
+// / stop-claiming branches, and nudges the planner. The ledger's own wrap-up flag
+// is cleared by BudgetLedger.Raise. The caller guarantees the task is not
+// terminal; this never revives a terminal task (that is the goal-edit path).
+func (e *Engine) clearBudgetSettle(t *Task) {
+	if e == nil || t == nil {
+		return
+	}
+	e.settling.Delete(t.ID)
+	t.Notify()
 }
 
 // seedBudget rebuilds spent tokens and turns from llm_usage for every new

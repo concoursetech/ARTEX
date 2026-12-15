@@ -49,7 +49,11 @@ Each release tag publishes `@concoursetech/artex-mcp-server` to Concourse's npm 
 ## Available Tools
 
 - Read-only: `artex_health`, `artex_list_tasks`, `artex_get_task`, `artex_list_findings`, `artex_get_task_coverage`, `artex_get_task_frontier`, `artex_get_task_egress`, `artex_get_task_report`, `artex_list_task_templates`, `artex_list_task_goals`, `artex_list_task_intents`, `artex_list_pending_approvals`, `artex_list_task_credentials`
-- Operator actions: `artex_create_task`, `artex_start_finding_retest`, `artex_create_task_template`, `artex_update_task_template`, `artex_edit_goal`, `artex_control_intent`, `artex_control_task`, `artex_add_task_credential`
+- Operator actions: `artex_create_task`, `artex_start_finding_retest`, `artex_create_task_template`, `artex_update_task_template`, `artex_edit_goal`, `artex_control_intent`, `artex_control_task`, `artex_add_task_credential`, `artex_set_task_budget`, `artex_extend_task_timeout`
+
+`artex_set_task_budget` raises a task's per-task token/turn run budget at runtime (`POST /api/tasks/{id}/budget`). It takes `task_id` plus the optional non-negative integers `task_budget_tokens`, `task_budget_turns`, `intent_budget_tokens`, `intent_budget_turns`. Values are **absolute floors** (raise to at least N): the budget is never lowered, and `0`/omitted leaves that component unchanged. At least one component must be positive. The server refuses a floor below the task's current spend plus wrap-up reserve, and refuses a terminal task (revive it via `artex_edit_goal` first). A component left unset falls back to the process-wide `ARTEX_*_BUDGET_*` env default.
+
+`artex_extend_task_timeout` extends a task's wall-clock timeout (`POST /api/tasks/{id}/extend`), the runtime sibling of the token/turn budget. It takes `task_id` and `seconds` (1–3600) to add to the remaining timeout budget. The task must be non-terminal and already have a timeout configured.
 
 `artex_create_task` creates **and immediately starts** a task; ARTEX has no draft state. Pass `template_id` to copy a saved template's description, goal, category and task-level intercept rules (explicit arguments override them), and optionally `credentials`, `timeout_minutes`, `llm_profile_ids`, `llm_rotate`, `source_task_ids` and `target_gate`. Templates never start anything, so `artex_create_task_template` is the way to stage a task in advance.
 

@@ -958,6 +958,7 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "POST /api/tasks/{id}/control", perm.Authenticated, s.control)
 	s.handle(mux, "POST /api/tasks/{id}/retarget", perm.Authenticated, s.retargetTaskHandler)
 	s.handle(mux, "POST /api/tasks/{id}/extend", perm.Authenticated, s.extendTaskHandler)
+	s.handle(mux, "POST /api/tasks/{id}/budget", perm.Authenticated, s.raiseTaskBudgetHandler) // raise the per-task token/turn budget at runtime (absolute floor)
 	s.handle(mux, "PUT /api/tasks/{id}/llm", perm.Authenticated, s.updateTaskLLMProfiles)
 	s.handle(mux, "GET /api/tasks/{id}/llm/resolution", perm.Authenticated, s.taskLLMResolutionHandler)
 	s.handle(mux, "POST /api/tasks/{id}/intents/{iid}/control", perm.Authenticated, s.controlIntent)
@@ -1983,15 +1984,22 @@ func truncateReply(s string) string {
 }
 
 type createTaskReq struct {
-	Name                 string   `json:"name,omitempty"` // optional task name; omitted/empty = unnamed
-	CategoryID           *int64   `json:"category_id,omitempty"`
-	Description          string   `json:"description"`
-	Goal                 string   `json:"goal"`
-	LLMProfileID         *int64   `json:"llm_profile_id,omitempty"`  // the LLM profile to run this task on; omitted/null = use the active profile
-	LLMProfileIDs        []int64  `json:"llm_profile_ids,omitempty"` // ordered task-level profile chain; the first entry takes effect initially
-	SourceTaskIDs        []string `json:"source_task_ids,omitempty"` // direct, read-only inherited source tasks
-	CompanyIDs           []int64  `json:"company_ids,omitempty"`     // links the company scope and snapshots its current assets; does not copy assets or force intent generation
-	TimeoutSeconds       int      `json:"timeout_seconds"`
+	Name           string   `json:"name,omitempty"` // optional task name; omitted/empty = unnamed
+	CategoryID     *int64   `json:"category_id,omitempty"`
+	Description    string   `json:"description"`
+	Goal           string   `json:"goal"`
+	LLMProfileID   *int64   `json:"llm_profile_id,omitempty"`  // the LLM profile to run this task on; omitted/null = use the active profile
+	LLMProfileIDs  []int64  `json:"llm_profile_ids,omitempty"` // ordered task-level profile chain; the first entry takes effect initially
+	SourceTaskIDs  []string `json:"source_task_ids,omitempty"` // direct, read-only inherited source tasks
+	CompanyIDs     []int64  `json:"company_ids,omitempty"`     // links the company scope and snapshots its current assets; does not copy assets or force intent generation
+	TimeoutSeconds int      `json:"timeout_seconds"`
+	// Optional per-task run budget overrides (tokens/turns). 0/omitted = use the
+	// process-wide ARTEX_*_BUDGET_* env default for that component. Must be
+	// non-negative. Mirrors timeout_seconds; raised at runtime via POST /budget.
+	TaskBudgetTokens     int64    `json:"task_budget_tokens,omitempty"`
+	TaskBudgetTurns      int64    `json:"task_budget_turns,omitempty"`
+	IntentBudgetTokens   int64    `json:"intent_budget_tokens,omitempty"`
+	IntentBudgetTurns    int64    `json:"intent_budget_turns,omitempty"`
 	LLMRotate            *bool    `json:"llm_rotate"`                  // distribute worker intents across the ordered profiles
 	PlanHeartbeatSeconds int      `json:"plan_heartbeat_seconds"`      // planner heartbeat interval (seconds); 0/omitted = default 600 (10min); floor = default = 600, lower values are raised to 600
 	PlanQuietMode        *bool    `json:"plan_quiet_mode,omitempty"`   // planner quiet-mode switch (#86); omitted = default on; false = edge rounds always plan
@@ -2039,6 +2047,10 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	if req.TimeoutSeconds < 0 {
 		req.TimeoutSeconds = 0
 	}
+	if req.TaskBudgetTokens < 0 || req.TaskBudgetTurns < 0 || req.IntentBudgetTokens < 0 || req.IntentBudgetTurns < 0 {
+		writeErr(w, 400, "budget values must be non-negative (0 or omitted = use the env default for that component)")
+		return
+	}
 	if len(req.SourceTaskIDs) > db.MaxTaskSourceCount {
 		writeErr(w, 400, fmt.Sprintf("at most %d source tasks may be selected", db.MaxTaskSourceCount))
 		return
@@ -2077,6 +2089,10 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds, PlanQuietMode: req.PlanQuietMode,
+		TaskBudgetTokens:    req.TaskBudgetTokens,
+		TaskBudgetTurns:     req.TaskBudgetTurns,
+		IntentBudgetTokens:  req.IntentBudgetTokens,
+		IntentBudgetTurns:   req.IntentBudgetTurns,
 		CoverageEnabled:     req.CoverageEnabled,
 		TaskMode:            req.TaskMode,
 		CoverageProfile:     req.CoverageProfile,
@@ -5189,5 +5205,91 @@ func (s *Server) extendTaskHandler(w http.ResponseWriter, r *http.Request) {
 		"timeout_seconds":   newTimeout,
 		"deadline_at":       dlUnix,
 		"remaining_seconds": remS,
+	})
+}
+
+// maxTaskBudgetValue bounds a single budget floor from the API, guarding against
+// absurd values (and keeping the ledger's token/turn math well clear of overflow).
+const maxTaskBudgetValue = int64(1) << 42 // ~4.4e12 tokens/turns, far above any real run
+
+// raiseTaskBudgetHandler raises the per-task token/turn run budget at runtime,
+// the budget sibling of extendTaskHandler. The body sets ABSOLUTE floors (raise
+// to at least N): it is idempotent and can never lower a cap. 0/omitted leaves a
+// component unchanged. It refuses a floor below the current spend plus wrap-up
+// reserve, and refuses a terminal task (revive it via the goal-edit path first).
+func (s *Server) raiseTaskBudgetHandler(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	t, ok := s.m.Task(id)
+	if !ok {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	var req struct {
+		TaskBudgetTokens   int64 `json:"task_budget_tokens"`
+		TaskBudgetTurns    int64 `json:"task_budget_turns"`
+		IntentBudgetTokens int64 `json:"intent_budget_tokens"`
+		IntentBudgetTurns  int64 `json:"intent_budget_turns"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	for _, v := range []int64{req.TaskBudgetTokens, req.TaskBudgetTurns, req.IntentBudgetTokens, req.IntentBudgetTurns} {
+		if v < 0 || v > maxTaskBudgetValue {
+			writeErr(w, 400, fmt.Sprintf("budget values must be between 0 and %d (0 = leave that component unchanged)", maxTaskBudgetValue))
+			return
+		}
+	}
+	if req.TaskBudgetTokens == 0 && req.TaskBudgetTurns == 0 && req.IntentBudgetTokens == 0 && req.IntentBudgetTurns == 0 {
+		writeErr(w, 400, "at least one of task_budget_tokens, task_budget_turns, intent_budget_tokens, intent_budget_turns must be positive")
+		return
+	}
+	if isTerminalStatus(s.resolvedTaskStatus(t)) {
+		writeErr(w, 409, "cannot raise the budget of a terminal task; revive it first (edit its goals) and then raise the budget")
+		return
+	}
+	if s.engine != nil {
+		if !s.engine.beginTaskOperation(id) {
+			writeErr(w, 409, "task is being deleted")
+			return
+		}
+		defer s.engine.decInflight(id)
+	}
+	floors := agent.BudgetFloors{
+		TaskTokens: req.TaskBudgetTokens, TaskTurns: req.TaskBudgetTurns,
+		IntentTokens: req.IntentBudgetTokens, IntentTurns: req.IntentBudgetTurns,
+	}
+	// Raise the live ledger first: it validates the floor against current spend and
+	// clears any budget-induced forced wrap-up. Only persist once it is accepted, so
+	// a rejected raise changes nothing. A floor below spend+reserve is a 409 conflict.
+	if s.engine != nil {
+		if err := s.engine.RaiseTaskBudget(t, floors); err != nil {
+			writeErr(w, 409, err.Error())
+			return
+		}
+	}
+	stored, err := s.m.RaiseTaskBudget(id, db.TaskBudget{
+		TaskTokens: req.TaskBudgetTokens, TaskTurns: req.TaskBudgetTurns,
+		IntentTokens: req.IntentBudgetTokens, IntentTurns: req.IntentBudgetTurns,
+	})
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if s.engine != nil {
+		s.engine.emitActivity(t, db.Activity{
+			Worker: "system",
+			Kind:   "text",
+			Summary: fmt.Sprintf("Task budget raised to tokens=%d turns=%d (intent tokens=%d turns=%d); 0 = env default",
+				stored.TaskTokens, stored.TaskTurns, stored.IntentTokens, stored.IntentTurns),
+		})
+	}
+	t.Notify()
+	writeJSON(w, 200, map[string]any{
+		"id":                   id,
+		"task_budget_tokens":   stored.TaskTokens,
+		"task_budget_turns":    stored.TaskTurns,
+		"intent_budget_tokens": stored.IntentTokens,
+		"intent_budget_turns":  stored.IntentTurns,
 	})
 }

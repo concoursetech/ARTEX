@@ -299,3 +299,75 @@ func TestTemplateTaskControlAndCredentialTools(t *testing.T) {
 		t.Fatalf("seen = %#v\nwant = %#v", seen, want)
 	}
 }
+
+// The runtime-knob tools (artex_set_task_budget / artex_extend_task_timeout) hit
+// the right routes with the right payloads and validate their arguments.
+func TestMCPTaskBudgetAndTimeoutTools(t *testing.T) {
+	var seen []string
+	var bodies []map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Method+" "+r.URL.Path)
+		var b map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		bodies = append(bodies, b)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer ts.Close()
+
+	client, err := newAPIClient(ts.URL, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newMCPServer(client)
+	ctx := context.Background()
+
+	// tools/list exposes both new write tools.
+	found := 0
+	for _, tl := range srv.tools {
+		if tl.Name == "artex_set_task_budget" || tl.Name == "artex_extend_task_timeout" {
+			found++
+		}
+	}
+	if found != 2 {
+		t.Fatalf("new tools missing from tools/list: found %d", found)
+	}
+
+	// Valid calls: only positive budget components are forwarded.
+	if _, err := srv.callTool(ctx, "artex_set_task_budget", json.RawMessage(`{"task_id":"12","task_budget_tokens":300000,"intent_budget_turns":0}`)); err != nil {
+		t.Fatalf("set_task_budget: %v", err)
+	}
+	if _, err := srv.callTool(ctx, "artex_extend_task_timeout", json.RawMessage(`{"task_id":"12","seconds":900}`)); err != nil {
+		t.Fatalf("extend: %v", err)
+	}
+
+	// Validation errors never reach the HTTP server.
+	for _, tc := range []struct {
+		tool, args, wantMsg string
+	}{
+		{"artex_set_task_budget", `{"task_id":"12"}`, "must be positive"},
+		{"artex_set_task_budget", `{"task_id":"../x","task_budget_tokens":1}`, "positive integer"},
+		{"artex_set_task_budget", `{"task_id":"12","task_budget_tokens":-1}`, "non-negative"},
+		{"artex_extend_task_timeout", `{"task_id":"12","seconds":5000}`, "between 1 and 3600"},
+		{"artex_extend_task_timeout", `{"task_id":"0","seconds":10}`, "positive integer"},
+	} {
+		_, err := srv.callTool(ctx, tc.tool, json.RawMessage(tc.args))
+		if err == nil || !strings.Contains(err.Error(), tc.wantMsg) {
+			t.Fatalf("%s(%s): err=%v, want containing %q", tc.tool, tc.args, err, tc.wantMsg)
+		}
+	}
+
+	want := []string{"POST /api/tasks/12/budget", "POST /api/tasks/12/extend"}
+	if strings.Join(seen, "|") != strings.Join(want, "|") {
+		t.Fatalf("seen paths = %#v, want %#v", seen, want)
+	}
+	if bodies[0]["task_budget_tokens"] != float64(300000) {
+		t.Fatalf("budget payload missing tokens: %#v", bodies[0])
+	}
+	if _, ok := bodies[0]["intent_budget_turns"]; ok {
+		t.Fatalf("a zero budget component should be omitted from the payload: %#v", bodies[0])
+	}
+	if bodies[1]["seconds"] != float64(900) {
+		t.Fatalf("extend payload wrong: %#v", bodies[1])
+	}
+}

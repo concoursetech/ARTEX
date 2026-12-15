@@ -101,6 +101,96 @@ func BudgetsFromEnv() (task, intent Budget) {
 		NewBudget(env("ARTEX_INTENT_BUDGET_TOKENS"), env("ARTEX_INTENT_BUDGET_TURNS"))
 }
 
+// TaskBudgetConfig carries a task's optional per-task budget overrides. Each
+// field is a raw configured value: >0 overrides that single component, while 0
+// (or less) means "use the env default for that component". Mirrors the per-task
+// TIMEOUT: a value chosen at creation, else the process-wide env default.
+type TaskBudgetConfig struct {
+	TaskTokens, TaskTurns, IntentTokens, IntentTurns int64
+}
+
+// BudgetsFor builds the task and intent budgets, using the per-task override for
+// each component when set (>0) and otherwise the env default from BudgetsFromEnv.
+// With an all-zero config it returns exactly BudgetsFromEnv, so a task with no
+// per-task budget behaves identically to today.
+func BudgetsFor(cfg TaskBudgetConfig) (task, intent Budget) {
+	envTask, envIntent := BudgetsFromEnv()
+	override := func(perTask, envCap int64) int64 {
+		if perTask > 0 {
+			return perTask
+		}
+		return envCap // already an effective cap (Unlimited when the env is unset)
+	}
+	task = Budget{override(cfg.TaskTokens, envTask.Tokens), override(cfg.TaskTurns, envTask.Turns)}
+	intent = Budget{override(cfg.IntentTokens, envIntent.Tokens), override(cfg.IntentTurns, envIntent.Turns)}
+	return task, intent
+}
+
+// BudgetFloors is a runtime "raise the budget to at least these values" request.
+// Each field is an absolute floor: a positive value raises that component's cap
+// to at least it; 0 (or less) leaves the component unchanged. It never lowers a
+// cap, so the request is idempotent and cannot accidentally shrink a budget.
+type BudgetFloors struct {
+	TaskTokens, TaskTurns, IntentTokens, IntentTurns int64
+}
+
+// Raise applies the requested absolute floors to the ledger's task/intent caps.
+// A positive floor on a currently-Unlimited dimension sets that cap (the operator
+// introducing a budget where there was none); on a finite dimension it raises the
+// cap to the floor but never lowers it (a floor at or below the current finite cap
+// is a no-op). A finite task floor below the task's already-spent amount plus that
+// dimension's wrap-up reserve is rejected (the task could not afford even its
+// forced wrap-up). Any cap change clears the forced wrap-up flag so dispatch and
+// planning resume. Returns whether any cap changed. A nil ledger is a no-op.
+func (l *BudgetLedger) Raise(f BudgetFloors) (bool, error) {
+	if l == nil {
+		return false, nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	// Reject a finite task-dimension floor below current spend + that floor's reserve.
+	if f.TaskTokens > 0 {
+		if need := l.spent.Tokens + max(f.TaskTokens*BudgetMarginPercent/100, BudgetMarginMinTokens); f.TaskTokens < need {
+			return false, fmt.Errorf("task token budget %d is below current spend plus wrap-up reserve (%d)", f.TaskTokens, need)
+		}
+	}
+	if f.TaskTurns > 0 {
+		if need := l.spent.Turns + max(f.TaskTurns*BudgetMarginPercent/100, BudgetMarginMinTurns); f.TaskTurns < need {
+			return false, fmt.Errorf("task turn budget %d is below current spend plus wrap-up reserve (%d)", f.TaskTurns, need)
+		}
+	}
+	changed := false
+	raise := func(cur, floor int64) int64 {
+		if floor <= 0 {
+			return cur
+		}
+		if cur == Unlimited || floor > cur { // set an uncapped dimension, or raise a finite one; never lower a finite cap
+			changed = true
+			return floor
+		}
+		return cur
+	}
+	l.task.Tokens = raise(l.task.Tokens, f.TaskTokens)
+	l.task.Turns = raise(l.task.Turns, f.TaskTurns)
+	l.intent.Tokens = raise(l.intent.Tokens, f.IntentTokens)
+	l.intent.Turns = raise(l.intent.Turns, f.IntentTurns)
+	if changed {
+		l.wrapup = false
+	}
+	return changed, nil
+}
+
+// TaskBudget reports the ledger's current task and intent caps (Unlimited stays
+// Unlimited). A nil ledger reports two unlimited budgets.
+func (l *BudgetLedger) TaskBudget() (task, intent Budget) {
+	if l == nil {
+		return NewBudget(0, 0), NewBudget(0, 0)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.task, l.intent
+}
+
 // BudgetLedger meters one task. The total is restored from llm_usage when the
 // ledger is created, including after a restart. Per-worker averages are not.
 type BudgetLedger struct {
