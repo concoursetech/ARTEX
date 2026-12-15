@@ -1010,10 +1010,18 @@ type TaskBudget struct {
 // is (re)built; NULL/0 still falls back to the env default. Returns the resulting
 // stored overrides.
 //
-// Callers MUST pass env-effective floors (agent.PersistFloors), not the raw
-// request floors: a floor at or below a component's env-inherited cap is passed as
-// 0 so it stays inherited (NULL) here, rather than being stored as a smaller
-// explicit override that a reload would then enforce in place of the env default.
+// Callers MUST pass the EFFECTIVE absolute caps (agent.OverridesFor), not the raw
+// request floors: a component at or below its env-inherited cap is passed as 0 so it
+// stays inherited (NULL) here, rather than being stored as a smaller explicit
+// override that a reload would then enforce in place of the env default. Since an
+// effective cap is never below the override it was seeded from, the GREATEST keeps
+// the write idempotent and never lowers while still yielding exactly the effective
+// cap, so the stored overrides equal the live ledger after the call.
+//
+// The UPDATE excludes terminal tasks (status NOT IN done/failed/timeout), mirroring
+// SetTerminalStatusGuarded: a task that went terminal after the caller's in-memory
+// check matches no row, so Scan returns sql.ErrNoRows and the caller refuses the
+// raise instead of persisting a change to a finished task.
 func (d *DB) RaiseTaskBudget(id int64, floors TaskBudget) (TaskBudget, error) {
 	var out TaskBudget
 	err := d.QueryRow(`
@@ -1022,7 +1030,7 @@ UPDATE tasks
        task_budget_turns    = NULLIF(GREATEST(COALESCE(task_budget_turns,0),    $3), 0),
        intent_budget_tokens = NULLIF(GREATEST(COALESCE(intent_budget_tokens,0), $4), 0),
        intent_budget_turns  = NULLIF(GREATEST(COALESCE(intent_budget_turns,0),  $5), 0)
- WHERE id = $1 AND deleted_at IS NULL
+ WHERE id = $1 AND deleted_at IS NULL AND status NOT IN ('done','failed','timeout')
  RETURNING COALESCE(task_budget_tokens,0), COALESCE(task_budget_turns,0), COALESCE(intent_budget_tokens,0), COALESCE(intent_budget_turns,0)`,
 		id, floors.TaskTokens, floors.TaskTurns, floors.IntentTokens, floors.IntentTurns).
 		Scan(&out.TaskTokens, &out.TaskTurns, &out.IntentTokens, &out.IntentTurns)

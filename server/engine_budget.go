@@ -2,10 +2,14 @@ package server
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"log"
+	"net/http"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/llmrec"
 )
 
@@ -57,20 +61,89 @@ func (e *Engine) taskBudgetConfig(taskID string) agent.TaskBudgetConfig {
 	}
 }
 
-// ValidateRaise reports whether a runtime raise to these floors would be accepted,
-// WITHOUT mutating the live ledger, so the endpoint can reject (409) before it
-// persists anything. A floor below current spend plus the wrap-up reserve is
-// rejected. There is always a live ledger (budgetFor never returns nil now), so
-// the check runs against the task's real accumulated spend.
-func (e *Engine) ValidateRaise(t *Task, floors agent.BudgetFloors) error {
+// errRaiseTerminal is returned (mapped to 409) when a runtime budget raise is
+// refused because the task is already terminal: the raise and the settle's terminal
+// commit are mutually exclusive under settleLock, so this is also how a task that
+// goes terminal mid-raise (in memory or, via the conditional UPDATE, in Postgres) is
+// refused. Revive the task through the goal-edit path, then raise the budget.
+var errRaiseTerminal = errors.New("cannot raise the budget of a terminal task; revive it first (edit its goals) and then raise the budget")
+
+// RaiseTaskBudgetCoordinated is the single serialized, coordinated runtime budget
+// raise. It replaces the former validate→persist→apply split, which let spend,
+// settlement and terminal transitions interleave across the lock/DB boundaries and
+// desynchronize the live ledger from the stored overrides (findings #1/#2/#8).
+//
+// Lock order (engine-wide invariant, also honored by settleTask and
+// clearBudgetSettle): the per-task settleLock is ALWAYS acquired before a ledger's
+// l.mu (and before the manager's state locks), and no code path holds l.mu while
+// acquiring settleLock — Raise/RaiseResult release l.mu before any settleLock use,
+// and the manager's status writers never take settleLock. So this nesting cannot
+// deadlock. budgetFor runs BEFORE the lock, so the ledger seed's own l.mu use (and
+// its DB read) never overlaps settleLock.
+//
+// Under settleLock(t.ID) — the same critical section settleTask uses for its
+// terminal commit — it:
+//  1. refuses a terminal task (409): checked inside the settle boundary, so a task
+//     going terminal mid-raise is refused and a raise and a settle terminal commit
+//     are mutually exclusive (#2); the DB write below also excludes terminal tasks;
+//  2. atomically validates+applies the floors to the live ledger (RaiseResult): a
+//     floor below spend+reserve is refused (409) with no mutation, and there is no
+//     validate→apply gap for a concurrent worker's spend to turn an accepted raise
+//     into a rejected one (#8);
+//  3. persists the EFFECTIVE absolute caps (OverridesFor), so the stored overrides
+//     equal the live ledger and a reload cannot drop the raise (#1); if the DB write
+//     fails it rolls the ledger back to its pre-raise caps and returns 500 — live
+//     and DB both stay on the old value, so no 200-with-disagreement path exists (#8);
+//  4. supersedes any in-flight BUDGET settle (never a DEADLINE settle) when a cap
+//     changed, so a settling-but-not-terminal task resumes.
+//
+// Returns the stored overrides (effective caps with env-inherited components as 0),
+// whether a cap changed, and an HTTP status (0 on success, else 409/500 with err).
+func (e *Engine) RaiseTaskBudgetCoordinated(t *Task, floors agent.BudgetFloors) (stored db.TaskBudget, changed bool, code int, err error) {
 	if e == nil || t == nil {
-		return nil
+		return db.TaskBudget{}, false, http.StatusInternalServerError, errors.New("budget engine unavailable")
 	}
 	l, err := e.budgetFor(t.ID)
 	if err != nil {
-		return err
+		return db.TaskBudget{}, false, http.StatusInternalServerError, err
 	}
-	return l.CanRaise(floors)
+	mu := e.settleLock(t.ID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	// (1) Terminal check inside the settle boundary.
+	if e.m != nil && isTerminalStatus(e.m.TaskStatus(t.ID)) {
+		return db.TaskBudget{}, false, http.StatusConflict, errRaiseTerminal
+	}
+
+	// (2) Atomic validate+apply on the canonical live ledger.
+	out, rollback, err := l.RaiseResult(floors)
+	if err != nil {
+		return db.TaskBudget{}, false, http.StatusConflict, err
+	}
+
+	// (3) Persist the effective absolute caps; the stored overrides and the live
+	// ledger are equal after this. The UPDATE is conditional on a non-terminal task,
+	// so a task that went terminal in Postgres after the in-memory check matches no
+	// row (sql.ErrNoRows): roll the ledger back and refuse as terminal, never a 500.
+	persist := agent.OverridesFor(out.Task, out.Intent)
+	stored, err = e.m.RaiseTaskBudget(t.ID, db.TaskBudget{
+		TaskTokens: persist.TaskTokens, TaskTurns: persist.TaskTurns,
+		IntentTokens: persist.IntentTokens, IntentTurns: persist.IntentTurns,
+	})
+	if err != nil {
+		rollback() // live ledger returns to its pre-raise caps; the DB write did nothing
+		if errors.Is(err, sql.ErrNoRows) {
+			return db.TaskBudget{}, false, http.StatusConflict, errRaiseTerminal
+		}
+		return db.TaskBudget{}, false, http.StatusInternalServerError, err
+	}
+
+	// (4) Publish: supersede any in-flight BUDGET settle (we already hold settleLock).
+	if out.Changed {
+		e.supersedeBudgetSettle(t.ID)
+	}
+	return stored, out.Changed, 0, nil
 }
 
 // RaiseTaskBudget applies the absolute floors to the task's canonical live budget
@@ -114,15 +187,28 @@ func (e *Engine) clearBudgetSettle(t *Task) {
 	}
 	mu := e.settleLock(t.ID)
 	mu.Lock()
-	if v, ok := e.settling.Load(t.ID); ok {
+	superseded := e.supersedeBudgetSettle(t.ID)
+	mu.Unlock()
+	if superseded {
+		t.Notify()
+	}
+}
+
+// supersedeBudgetSettle supersedes an in-flight BUDGET settle for taskID while the
+// caller ALREADY holds settleLock(taskID): it clears the settling entry (so the
+// settle's terminal commit, which rechecks its generation under this same lock,
+// sees it gone and declines to mark the task timed out). It leaves a DEADLINE settle
+// untouched — a budget raise must never let work resume during a deadline drain or
+// cancel the deadline's terminal write — and returns false in that case. Callers
+// that do not already hold settleLock use clearBudgetSettle.
+func (e *Engine) supersedeBudgetSettle(taskID string) bool {
+	if v, ok := e.settling.Load(taskID); ok {
 		if ss, ok := v.(settleState); ok && ss.reason == reasonDeadline {
-			mu.Unlock()
-			return // a deadline settle is in progress: a budget raise must not interfere
+			return false // a deadline settle is in progress: a budget raise must not interfere
 		}
 	}
-	e.settling.Delete(t.ID) // supersede any in-flight budget settle (it checks its generation under this lock)
-	mu.Unlock()
-	t.Notify()
+	e.settling.Delete(taskID)
+	return true
 }
 
 // seedBudget rebuilds spent tokens and turns from llm_usage for every new

@@ -5261,37 +5261,24 @@ func (s *Server) raiseTaskBudgetHandler(w http.ResponseWriter, r *http.Request) 
 		TaskTokens: req.TaskBudgetTokens, TaskTurns: req.TaskBudgetTurns,
 		IntentTokens: req.IntentBudgetTokens, IntentTurns: req.IntentBudgetTurns,
 	}
-	// Ordering so a rejected or failed write changes nothing (ledger, DB and DTO
-	// never disagree after the call): (1) validate the floor against current spend
-	// WITHOUT mutating the live ledger → 409 if below spend+reserve; (2) persist the
-	// per-task override to Postgres, computing the stored value from the env-inherited
-	// effective caps so a floor at or below a component's env default stays inherited
-	// (never stored as a smaller override that a reload would then enforce); (3) only
-	// then publish the live ledger raise + clear any budget settle + notify.
-	if s.engine != nil {
-		if err := s.engine.ValidateRaise(t, floors); err != nil {
-			writeErr(w, 409, err.Error())
-			return
-		}
-	}
-	persist := agent.PersistFloors(floors)
-	stored, err := s.m.RaiseTaskBudget(id, db.TaskBudget{
-		TaskTokens: persist.TaskTokens, TaskTurns: persist.TaskTurns,
-		IntentTokens: persist.IntentTokens, IntentTurns: persist.IntentTurns,
-	})
-	if err != nil {
-		writeErr(w, 500, err.Error())
+	// One serialized, coordinated update (Engine.RaiseTaskBudgetCoordinated): under
+	// the task's settleLock it checks terminal state, atomically validates+applies
+	// the floors to the live ledger, persists the EFFECTIVE absolute caps (rolling
+	// the ledger back if the write fails), and supersedes any in-flight budget
+	// settle. There is therefore no path that returns 200 while the live ledger and
+	// the stored overrides disagree, and no spend, settlement or terminal transition
+	// can interleave to desync them (findings #1/#2/#8). The early terminal check
+	// above is a fast reject; the authoritative one is inside the settle boundary.
+	if s.engine == nil {
+		writeErr(w, 500, "budget engine unavailable")
 		return
 	}
-	if s.engine != nil {
-		// Persist succeeded; apply the live raise. A spend race since validation
-		// could in theory reject here, but the DB is now authoritative and the live
-		// ledger reconciles on its next rebuild, so do not fail the request.
-		if err := s.engine.RaiseTaskBudget(t, floors); err != nil {
-			log.Printf("[budget] task %s: live ledger raise after persist did not apply: %v", id, err)
-		}
+	stored, changed, code, err := s.engine.RaiseTaskBudgetCoordinated(t, floors)
+	if code != 0 {
+		writeErr(w, code, err.Error())
+		return
 	}
-	if s.engine != nil {
+	if changed {
 		s.engine.emitActivity(t, db.Activity{
 			Worker: "system",
 			Kind:   "text",

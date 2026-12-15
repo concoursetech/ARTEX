@@ -203,30 +203,81 @@ func (l *BudgetLedger) Raise(f BudgetFloors) (bool, error) {
 	return changed, nil
 }
 
-// PersistFloors maps a runtime raise's absolute floors to the per-task override
-// values to STORE, computed from the env-inherited effective caps. A component
-// whose floor does not exceed its effective (env) cap stays inherited (0 = unset),
-// so a reload keeps using the env default instead of a smaller explicit override
-// (the bug of storing a sub-env floor and lowering the cap on the next rebuild). A
-// component whose floor exceeds its effective cap, or introduces a cap where the
-// env is unset, is stored as that raised cap. Persistence still takes GREATEST
-// against any existing stored override, so this is idempotent and never lowers.
-func PersistFloors(f BudgetFloors) BudgetFloors {
+// RaiseOutcome is the result of an atomic RaiseResult: the EFFECTIVE absolute caps
+// after the raise (Task + Intent, each with Tokens and Turns) and whether any cap
+// actually changed.
+type RaiseOutcome struct {
+	Task, Intent Budget
+	Changed      bool
+}
+
+// RaiseResult atomically validates and applies a runtime raise under l.mu, with no
+// gap between the spend check and the cap change: a worker's concurrent Record
+// cannot push spend past the floor between validation and application (the race the
+// two-step ValidateRaise-then-Raise path could not prevent, which could turn an
+// accepted raise into a post-persist rejection). It rejects a finite task floor
+// below current spend plus that dimension's wrap-up reserve (the same rule as
+// CanRaise/Raise). On acceptance it applies the never-lowering raise, clears any
+// forced wrap-up when a cap changed, and returns the resulting EFFECTIVE absolute
+// caps plus whether anything changed. The second return is a rollback closure that
+// restores the exact pre-raise caps and wrap-up flag under l.mu; the coordinated
+// endpoint calls it ONLY when the subsequent DB persist fails, so the live ledger
+// and the DB never disagree (Raise/RaiseResult stay never-lowering in normal use —
+// rollback is the single exception and only ever restores a value this same call
+// just raised from). A nil ledger accepts, reports two Unlimited caps and no change,
+// and returns a no-op rollback.
+func (l *BudgetLedger) RaiseResult(f BudgetFloors) (RaiseOutcome, func(), error) {
+	noop := func() {}
+	if l == nil {
+		return RaiseOutcome{Task: NewBudget(0, 0), Intent: NewBudget(0, 0)}, noop, nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := checkRaiseFloors(f, l.spent); err != nil {
+		return RaiseOutcome{}, noop, err
+	}
+	prevTask, prevIntent, prevWrapup := l.task, l.intent, l.wrapup
+	task := Budget{raiseCap(l.task.Tokens, f.TaskTokens), raiseCap(l.task.Turns, f.TaskTurns)}
+	intent := Budget{raiseCap(l.intent.Tokens, f.IntentTokens), raiseCap(l.intent.Turns, f.IntentTurns)}
+	changed := task != l.task || intent != l.intent
+	l.task, l.intent = task, intent
+	if changed {
+		l.wrapup = false
+	}
+	rollback := func() {
+		l.mu.Lock()
+		l.task, l.intent, l.wrapup = prevTask, prevIntent, prevWrapup
+		l.mu.Unlock()
+	}
+	return RaiseOutcome{Task: task, Intent: intent, Changed: changed}, rollback, nil
+}
+
+// OverridesFor maps a ledger's EFFECTIVE task and intent caps to the per-task
+// override values to STORE. For each component it stores the effective cap when it
+// differs from that component's env default, and 0 (inherit the env default via
+// NULL) otherwise — including an Unlimited effective cap, which never stores a
+// sentinel. Because the effective caps already incorporate any existing explicit
+// override AND the just-applied raise, persisting these makes the stored overrides
+// equal the live ledger: the env=default / smaller-existing-override / sub-default
+// raise case that floor-based persistence mis-stored (storing 0 and keeping the
+// stale smaller override, so a rebuild dropped the raise) now records the real
+// raised cap, and a rebuild reproduces exactly the live caps. Persistence still
+// takes GREATEST against the existing stored override (db.RaiseTaskBudget); since an
+// effective cap is never below the override it was seeded from, GREATEST yields
+// exactly these values, so the write stays idempotent and never lowers.
+func OverridesFor(task, intent Budget) BudgetFloors {
 	envTask, envIntent := BudgetsFromEnv()
-	persist := func(envCap, floor int64) int64 {
-		if floor <= 0 {
+	store := func(eff, env int64) int64 {
+		if eff == Unlimited || eff == env {
 			return 0
 		}
-		if eff := raiseCap(envCap, floor); eff != envCap {
-			return eff
-		}
-		return 0 // floor does not exceed the env effective cap → stay inherited (null)
+		return eff
 	}
 	return BudgetFloors{
-		TaskTokens:   persist(envTask.Tokens, f.TaskTokens),
-		TaskTurns:    persist(envTask.Turns, f.TaskTurns),
-		IntentTokens: persist(envIntent.Tokens, f.IntentTokens),
-		IntentTurns:  persist(envIntent.Turns, f.IntentTurns),
+		TaskTokens:   store(task.Tokens, envTask.Tokens),
+		TaskTurns:    store(task.Turns, envTask.Turns),
+		IntentTokens: store(intent.Tokens, envIntent.Tokens),
+		IntentTurns:  store(intent.Turns, envIntent.Turns),
 	}
 }
 

@@ -259,3 +259,76 @@ func TestRaiseBudgetSubEnvFloorStaysInherited(t *testing.T) {
 		t.Fatalf("reload effective cap = %d, want the env default 1000000", tb.Tokens)
 	}
 }
+
+// #1: a raise ABOVE an existing explicit (sub-env) override but still BELOW the env
+// default must persist the RAISED value — the case floor-based persistence dropped
+// (it compared the floor only to the env default, stored 0, and GREATEST kept the
+// smaller stored override, so a rebuild lost the raise). Persisting the EFFECTIVE
+// cap records 150,000, and a ledger rebuilt from it reproduces exactly that.
+func TestRaiseBudgetAboveExistingOverrideBelowEnvPersistsRaise(t *testing.T) {
+	skipWithoutDSN(t)
+	t.Setenv("ARTEX_TASK_BUDGET_TOKENS", "1000000") // env default 1,000,000
+	t.Setenv("ARTEX_TASK_BUDGET_TURNS", "")
+	t.Setenv("ARTEX_INTENT_BUDGET_TOKENS", "")
+	t.Setenv("ARTEX_INTENT_BUDGET_TURNS", "")
+
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	if m.pg == nil {
+		db.SkipNoPG(t)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s := New(ctx, m, "", m.dir, m.dir)
+	t.Cleanup(func() { stopTestServer(t, s, cancel) })
+
+	// Explicit per-task override of 100,000 — below the 1,000,000 env default.
+	task, err := m.CreateTaskWithOptions("override-raise", "goal", db.TaskCreateOptions{TaskBudgetTokens: 100000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) })
+
+	h := s.Handler()
+	tok, err := signJWT(s.jwtKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Raise to 150,000: above the 100,000 override, below the 1,000,000 env default.
+	req := httptest.NewRequest("POST", "/api/tasks/"+task.ID+"/budget", bytes.NewBufferString(`{"task_budget_tokens":150000}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("raise expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// The live ledger reflects the raise.
+	l, err := s.engine.budgetFor(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := l.TaskBudget(); got.Tokens != 150000 {
+		t.Fatalf("live ledger cap after raise = %d, want 150000", got.Tokens)
+	}
+
+	taskID, err := strconv.ParseInt(task.ID, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := m.PG().GetTask(taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Persisted as the raised value (NOT left at 100,000 and NOT dropped to 0/env).
+	if got.TaskBudgetTokens != 150000 {
+		t.Fatalf("raise above the existing override persisted as %d, want 150000 (#1)", got.TaskBudgetTokens)
+	}
+	// A rebuild from the stored override reproduces the raised cap — live == DB == reload.
+	if tb, _ := agent.BudgetsFor(agent.TaskBudgetConfig{TaskTokens: got.TaskBudgetTokens}); tb.Tokens != 150000 {
+		t.Fatalf("reload effective cap = %d, want the persisted 150000", tb.Tokens)
+	}
+}
