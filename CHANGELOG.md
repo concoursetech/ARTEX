@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added
+
+- Release tags publish `ghcr.io/<owner>/artex-mcp-server`, a multi-arch image of the stdio MCP server, so `.mcp.json` can run it with `docker run -i --rm` instead of a locally built binary (docs/MCP_SERVER.md). The image reports the release tag as its MCP server version.
+
 ## [0.7.2] - 2026-12-14
 
 ### Security

@@ -1,0 +1,21 @@
+# artex-mcp-server: the stdio MCP server for external MCP clients (docs/MCP_SERVER.md).
+# Run with `docker run -i --rm -e ARTEX_URL -e ARTEX_TOKEN <image>`; it reads
+# JSON-RPC on stdin and writes responses on stdout, with no listener.
+FROM --platform=$BUILDPLATFORM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+COPY config/ ./config/
+COPY cmd/artex-mcp-server/ ./cmd/artex-mcp-server/
+ARG TARGETOS=linux
+ARG TARGETARCH
+ARG ARTEX_VERSION=dev
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
+    -ldflags="-s -w -X main.serverVersion=${ARTEX_VERSION#v}" \
+    -o /out/artex-mcp-server ./cmd/artex-mcp-server
+
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 10001 mcp && useradd -u 10001 -g 10001 -d /nonexistent -s /usr/sbin/nologin mcp
+COPY --from=build /out/artex-mcp-server /usr/local/bin/artex-mcp-server
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/artex-mcp-server"]
