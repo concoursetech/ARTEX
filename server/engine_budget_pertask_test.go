@@ -35,16 +35,32 @@ func TestEngineBudgetPerTaskOverridesEnv(t *testing.T) {
 	}
 }
 
-// With neither env nor a per-task budget there is still no ledger (passthrough).
-func TestEngineBudgetNoEnvNoOverrideIsNil(t *testing.T) {
+// With neither env nor a per-task budget there is still a live (Unlimited)
+// metering ledger, so spend accumulates for a possible future raise — but it never
+// gates: both caps stay Unlimited.
+func TestEngineBudgetNoEnvNoOverrideMetersUnlimited(t *testing.T) {
 	for _, k := range []string{"ARTEX_TASK_BUDGET_TOKENS", "ARTEX_TASK_BUDGET_TURNS", "ARTEX_INTENT_BUDGET_TOKENS", "ARTEX_INTENT_BUDGET_TURNS"} {
 		t.Setenv(k, "")
 	}
 	task := &Task{ID: "3"}
 	m := &Manager{tasks: map[string]*Task{task.ID: task}}
 	e := NewEngine(m)
-	if l := testBudgetLedger(t, e, task.ID); l != nil {
-		t.Fatalf("no env and no override should leave the task unbudgeted, got %+v", l)
+	l := testBudgetLedger(t, e, task.ID)
+	if l == nil {
+		t.Fatal("every task should get a live metering ledger, even with no budget")
+	}
+	gotTask, gotIntent := l.TaskBudget()
+	if gotTask.Tokens != agent.Unlimited || gotTask.Turns != agent.Unlimited ||
+		gotIntent.Tokens != agent.Unlimited || gotIntent.Turns != agent.Unlimited {
+		t.Fatalf("no env/override should be an Unlimited ledger: task=%+v intent=%+v", gotTask, gotIntent)
+	}
+	// Spend meters into the ledger but never gates an Unlimited task.
+	l.Record(llm.Usage{InputTokens: 5_000_000})
+	if st := l.State(); !st.Dispatch || !st.Plan || st.HardExhausted {
+		t.Fatalf("Unlimited ledger must never gate: %+v", st)
+	}
+	if e.budgetBlocksClaim(task.ID) {
+		t.Fatal("Unlimited ledger blocked a worker claim")
 	}
 }
 
@@ -96,8 +112,10 @@ func TestEngineRaiseTaskBudgetLiveLedger(t *testing.T) {
 	}
 }
 
-// RaiseTaskBudget builds a ledger for a task that had no budget configured.
-func TestEngineRaiseTaskBudgetBuildsLedger(t *testing.T) {
+// RaiseTaskBudget introduces a finite cap on the task's existing (Unlimited)
+// metering ledger — the SAME canonical ledger spend was metering into — instead of
+// building and storing a detached one, so no accumulated spend is lost (#4/#5).
+func TestEngineRaiseTaskBudgetIntroducesCapOnLiveLedger(t *testing.T) {
 	for _, k := range []string{"ARTEX_TASK_BUDGET_TOKENS", "ARTEX_TASK_BUDGET_TURNS", "ARTEX_INTENT_BUDGET_TOKENS", "ARTEX_INTENT_BUDGET_TURNS"} {
 		t.Setenv(k, "")
 	}
@@ -105,17 +123,26 @@ func TestEngineRaiseTaskBudgetBuildsLedger(t *testing.T) {
 	m := &Manager{tasks: map[string]*Task{task.ID: task}}
 	e := NewEngine(m)
 
-	if l := testBudgetLedger(t, e, task.ID); l != nil {
-		t.Fatal("precondition: task should start unbudgeted")
+	// The task meters into its live Unlimited ledger before any cap exists.
+	live := testBudgetLedger(t, e, task.ID)
+	if live == nil {
+		t.Fatal("precondition: task should have a live metering ledger")
 	}
+	live.Record(llm.Usage{InputTokens: 70000}) // spend accumulated with no cap yet
+
 	if err := e.RaiseTaskBudget(task, agent.BudgetFloors{TaskTokens: 200000}); err != nil {
-		t.Fatalf("raise on an unbudgeted task failed: %v", err)
+		t.Fatalf("raise introducing a cap failed: %v", err)
 	}
-	l := testBudgetLedger(t, e, task.ID)
-	if l == nil {
-		t.Fatal("raise did not build a ledger for the previously unbudgeted task")
+	after := testBudgetLedger(t, e, task.ID)
+	if after != live {
+		t.Fatal("raise replaced the canonical ledger instead of raising it in place")
 	}
-	if got, _ := l.TaskBudget(); got.Tokens != 200000 {
-		t.Fatalf("built ledger cap = %d, want 200000", got.Tokens)
+	got, _ := after.TaskBudget()
+	if got.Tokens != 200000 {
+		t.Fatalf("cap after raise = %d, want 200000", got.Tokens)
+	}
+	// The 70k spent BEFORE the cap existed is still counted (not lost to a reseed).
+	if st := after.State(); st.Spent.Tokens != 70000 {
+		t.Fatalf("pre-cap spend lost: spent=%d, want 70000", st.Spent.Tokens)
 	}
 }

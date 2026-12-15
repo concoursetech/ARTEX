@@ -57,6 +57,52 @@ func TestBudgetsForCreatesLedgerWithoutEnv(t *testing.T) {
 	}
 }
 
+// PersistFloors computes the per-task override to STORE from the env-inherited
+// effective caps: a floor at or below a component's env cap stays inherited (0),
+// so a reload keeps using the env default instead of a smaller explicit override
+// (#1). A floor above the env cap, or any positive floor on an unset env
+// component, is stored as the raised cap. It is also consistent with the live
+// ledger: a sub-env floor is a no-op on both.
+func TestPersistFloorsLeavesSubEnvFloorInherited(t *testing.T) {
+	t.Setenv("ARTEX_TASK_BUDGET_TOKENS", "1000000") // finite env cap
+	t.Setenv("ARTEX_TASK_BUDGET_TURNS", "")         // unset → Unlimited
+	t.Setenv("ARTEX_INTENT_BUDGET_TOKENS", "")
+	t.Setenv("ARTEX_INTENT_BUDGET_TURNS", "")
+
+	// Floor below the finite env cap → not stored (stays inherited), so a rebuild
+	// keeps the 1,000,000 env default rather than dropping to 500,000.
+	if p := PersistFloors(BudgetFloors{TaskTokens: 500000}); p.TaskTokens != 0 {
+		t.Fatalf("sub-env floor stored as override %d, want 0 (inherited)", p.TaskTokens)
+	}
+	// Floor equal to the env cap → inherited.
+	if p := PersistFloors(BudgetFloors{TaskTokens: 1000000}); p.TaskTokens != 0 {
+		t.Fatalf("floor equal to env cap stored as override %d, want 0", p.TaskTokens)
+	}
+	// Floor above the env cap → stored as the raised cap.
+	if p := PersistFloors(BudgetFloors{TaskTokens: 2000000}); p.TaskTokens != 2000000 {
+		t.Fatalf("supra-env floor = %d, want 2000000", p.TaskTokens)
+	}
+	// A positive floor on an unset (Unlimited) env component introduces/stores a cap.
+	if p := PersistFloors(BudgetFloors{IntentTokens: 40000}); p.IntentTokens != 40000 {
+		t.Fatalf("floor on an unset env component = %d, want 40000", p.IntentTokens)
+	}
+
+	// Consistency with the live ledger: a sub-env floor is a no-op on both the stored
+	// override (above) and a ledger rebuilt from the env, so live == reload == env cap.
+	envLedger := NewMeteringLedger(BudgetsFor(TaskBudgetConfig{})) // no override → env 1,000,000
+	if changed, err := envLedger.Raise(BudgetFloors{TaskTokens: 500000}); err != nil || changed {
+		t.Fatalf("sub-env floor should be a live no-op: changed=%v err=%v", changed, err)
+	}
+	if got, _ := envLedger.TaskBudget(); got.Tokens != 1000000 {
+		t.Fatalf("live cap after sub-env floor = %d, want the env default 1000000", got.Tokens)
+	}
+	// Rebuild from the (still-inherited) override: also the env default.
+	reload := NewMeteringLedger(BudgetsFor(TaskBudgetConfig{TaskTokens: 0}))
+	if got, _ := reload.TaskBudget(); got.Tokens != 1000000 {
+		t.Fatalf("rebuilt cap = %d, want the env default 1000000", got.Tokens)
+	}
+}
+
 // Raise raises caps to absolute floors, never lowers, clears forced wrap-up, and
 // rejects a floor below current spend plus the wrap-up reserve.
 func TestBudgetLedgerRaise(t *testing.T) {
@@ -97,5 +143,27 @@ func TestBudgetLedgerRaise(t *testing.T) {
 	// A nil ledger is a safe no-op.
 	if changed, err := (*BudgetLedger)(nil).Raise(BudgetFloors{TaskTokens: 1}); err != nil || changed {
 		t.Fatalf("nil ledger raise = (%v,%v), want (false,nil)", changed, err)
+	}
+}
+
+// CanRaise validates a raise against current spend+reserve WITHOUT mutating the
+// ledger, so the endpoint can reject before it persists anything (#3).
+func TestBudgetLedgerCanRaiseIsNonMutating(t *testing.T) {
+	l := NewBudgetLedger(NewBudget(100000, 0), NewBudget(0, 0))
+	l.Record(llm.Usage{InputTokens: 60000}) // spent 60k; reserve floor 20k → need 80k
+
+	before, _ := l.TaskBudget()
+	if err := l.CanRaise(BudgetFloors{TaskTokens: 50000}); err == nil {
+		t.Fatal("CanRaise should reject a floor below spend+reserve")
+	}
+	if err := l.CanRaise(BudgetFloors{TaskTokens: 250000}); err != nil {
+		t.Fatalf("CanRaise should accept a sufficient floor: %v", err)
+	}
+	// Neither call changed the caps.
+	if after, _ := l.TaskBudget(); after != before {
+		t.Fatalf("CanRaise mutated the ledger: %+v -> %+v", before, after)
+	}
+	if st := l.State(); st.Spent.Tokens != 60000 {
+		t.Fatalf("CanRaise mutated spend: %d", st.Spent.Tokens)
 	}
 }

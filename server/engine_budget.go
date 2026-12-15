@@ -9,16 +9,21 @@ import (
 	"github.com/Autumn-27/artex/llmrec"
 )
 
-// Hierarchical run budgets (agent/budget.go), off unless an ARTEX_*_BUDGET_* env
-// var is set. Every helper here is a no-op when budgetFor returns nil.
+// Hierarchical run budgets (agent/budget.go). Enforcement is off unless an
+// ARTEX_*_BUDGET_* env var or a per-task override gives a finite cap, but every
+// task gets a live metering ledger so a runtime raise sees real accumulated spend.
 
-// budgetFor returns the task's budget ledger, created on first use from the env;
-// nil when no budget is configured (passthrough).
+// budgetFor returns the task's budget ledger, created on first use. The ledger is
+// always non-nil (NewMeteringLedger): an all-Unlimited ledger meters spend but
+// never gates, so a later Raise that introduces a finite cap already has the full
+// in-memory total and no spend from in-flight runs is lost. The returned ledger is
+// the canonical LoadOrStore'd instance that every worker and planner round meters
+// into, so concurrent first readers (and first raises) converge on one object.
 func (e *Engine) budgetFor(taskID string) (*agent.BudgetLedger, error) {
 	if v, ok := e.budgets.Load(taskID); ok {
 		return v.(*agent.BudgetLedger), nil
 	}
-	created := agent.NewBudgetLedger(agent.BudgetsFor(e.taskBudgetConfig(taskID)))
+	created := agent.NewMeteringLedger(agent.BudgetsFor(e.taskBudgetConfig(taskID)))
 	if err := e.seedBudget(taskID, created); err != nil {
 		// Leave the cache empty so a later successful read can restore the total.
 		log.Printf("[budget] task %s: %v", taskID, err)
@@ -41,22 +46,23 @@ func (e *Engine) taskBudgetConfig(taskID string) agent.TaskBudgetConfig {
 	if !ok || t == nil {
 		return agent.TaskBudgetConfig{}
 	}
+	// Read the four override fields through the synchronized snapshot so a
+	// concurrent multi-component raise cannot seed the ledger from a mixed view.
+	b := t.BudgetSnapshot()
 	return agent.TaskBudgetConfig{
-		TaskTokens:   t.TaskBudgetTokens,
-		TaskTurns:    t.TaskBudgetTurns,
-		IntentTokens: t.IntentBudgetTokens,
-		IntentTurns:  t.IntentBudgetTurns,
+		TaskTokens:   b.TaskTokens,
+		TaskTurns:    b.TaskTurns,
+		IntentTokens: b.IntentTokens,
+		IntentTurns:  b.IntentTurns,
 	}
 }
 
-// RaiseTaskBudget raises the task's live budget ledger caps to the given absolute
-// floors and clears any budget-induced forced wrap-up, so a settling-but-not-yet-
-// terminal task can dispatch workers and plan again (mirrors the timeout revival
-// clearing settle state). It builds a ledger when the task had no budget before
-// (env unset and no prior per-task override). It rejects a floor below the
-// current spend plus wrap-up reserve. The caller persists the new per-task budget
-// to the DB; this updates the in-memory ledger that enforces it.
-func (e *Engine) RaiseTaskBudget(t *Task, floors agent.BudgetFloors) error {
+// ValidateRaise reports whether a runtime raise to these floors would be accepted,
+// WITHOUT mutating the live ledger, so the endpoint can reject (409) before it
+// persists anything. A floor below current spend plus the wrap-up reserve is
+// rejected. There is always a live ledger (budgetFor never returns nil now), so
+// the check runs against the task's real accumulated spend.
+func (e *Engine) ValidateRaise(t *Task, floors agent.BudgetFloors) error {
 	if e == nil || t == nil {
 		return nil
 	}
@@ -64,26 +70,25 @@ func (e *Engine) RaiseTaskBudget(t *Task, floors agent.BudgetFloors) error {
 	if err != nil {
 		return err
 	}
-	if l == nil {
-		// No budget was configured. Build one from the floors (0 floors stay the
-		// env default / Unlimited) and seed its spend from llm_usage so prior spend
-		// still counts. Validate before caching so a rejected raise changes nothing.
-		created := agent.NewBudgetLedger(agent.BudgetsFor(agent.TaskBudgetConfig{
-			TaskTokens: floors.TaskTokens, TaskTurns: floors.TaskTurns,
-			IntentTokens: floors.IntentTokens, IntentTurns: floors.IntentTurns,
-		}))
-		if created == nil {
-			return nil // all floors zero and no env budget → still no budget
-		}
-		if err := e.seedBudget(t.ID, created); err != nil {
-			return err
-		}
-		if _, err := created.Raise(floors); err != nil {
-			return err
-		}
-		e.budgets.Store(t.ID, created)
-		e.clearBudgetSettle(t)
+	return l.CanRaise(floors)
+}
+
+// RaiseTaskBudget applies the absolute floors to the task's canonical live budget
+// ledger (the one every worker and planner round meters into, via budgetFor's
+// LoadOrStore) and, when a cap actually changes, lifts any budget-induced forced
+// wrap-up so a settling-but-not-yet-terminal task can dispatch and plan again. It
+// never hand-builds or replaces the ledger, so a concurrent first raise cannot
+// clobber another's caps or detach in-flight workers from the metering sink. The
+// endpoint persists the per-task override to the DB BEFORE calling this; here we
+// only publish the live change. A floor below current spend plus the wrap-up
+// reserve is rejected (it should already have been caught by ValidateRaise).
+func (e *Engine) RaiseTaskBudget(t *Task, floors agent.BudgetFloors) error {
+	if e == nil || t == nil {
 		return nil
+	}
+	l, err := e.budgetFor(t.ID)
+	if err != nil {
+		return err
 	}
 	changed, err := l.Raise(floors)
 	if err != nil {
@@ -96,15 +101,27 @@ func (e *Engine) RaiseTaskBudget(t *Task, floors agent.BudgetFloors) error {
 }
 
 // clearBudgetSettle lifts a budget-induced forced wrap-up on a NON-terminal task:
-// it clears the settling flag so the planner and workers leave their drop-wakeups
-// / stop-claiming branches, and nudges the planner. The ledger's own wrap-up flag
-// is cleared by BudgetLedger.Raise. The caller guarantees the task is not
-// terminal; this never revives a terminal task (that is the goal-edit path).
+// it supersedes an in-flight BUDGET settle (so that settle declines to mark the
+// task timed out) by clearing the settling flag under the per-task settle lock,
+// and nudges the planner so it leaves its drop-wakeups / stop-claiming branches.
+// It never touches a DEADLINE settle: a budget raise must not let work resume
+// during a deadline drain or cancel the deadline's terminal write. The ledger's
+// own wrap-up flag is cleared by BudgetLedger.Raise. The caller guarantees the
+// task is not terminal; this never revives a terminal task (that is the goal-edit path).
 func (e *Engine) clearBudgetSettle(t *Task) {
 	if e == nil || t == nil {
 		return
 	}
-	e.settling.Delete(t.ID)
+	mu := e.settleLock(t.ID)
+	mu.Lock()
+	if v, ok := e.settling.Load(t.ID); ok {
+		if ss, ok := v.(settleState); ok && ss.reason == reasonDeadline {
+			mu.Unlock()
+			return // a deadline settle is in progress: a budget raise must not interfere
+		}
+	}
+	e.settling.Delete(t.ID) // supersede any in-flight budget settle (it checks its generation under this lock)
+	mu.Unlock()
 	t.Notify()
 }
 
@@ -144,7 +161,11 @@ func (e *Engine) budgetStop(ctx context.Context, t *Task) (*agent.BudgetLedger, 
 		return nil, false
 	}
 	st := l.State()
-	log.Printf("[budget] task %s planner round: %s", t.ID, st.Line())
+	if isFiniteBudget(st.Task) {
+		// Only log for a task that actually has a cap; an Unlimited metering ledger
+		// runs for every task and would otherwise spam a line per planner round.
+		log.Printf("[budget] task %s planner round: %s", t.ID, st.Line())
+	}
 	if st.Plan {
 		return l, false
 	}
@@ -164,8 +185,23 @@ func budgetRoundCtx(ctx context.Context, l *agent.BudgetLedger, wrapup bool) con
 		return ctx
 	}
 	m := l.StartPlannerRound(wrapup)
-	ctx = agent.WithBudgetRound(ctx, agent.BudgetRound{Line: l.State().Line(), WrapUp: wrapup, Meter: m})
+	st := l.State()
+	// An Unlimited metering ledger still meters (so a later raise sees real spend)
+	// but must not inject a budget line into the planner prompt or clamp its turns:
+	// leave Line empty unless the task actually has a finite cap.
+	line := ""
+	if isFiniteBudget(st.Task) {
+		line = st.Line()
+	}
+	ctx = agent.WithBudgetRound(ctx, agent.BudgetRound{Line: line, WrapUp: wrapup, Meter: m})
 	return llmrec.WithUsageSink(ctx, m.Record)
+}
+
+// isFiniteBudget reports whether a task budget actually caps a dimension (so the
+// metering ledger gates and is worth surfacing), as opposed to a pure Unlimited
+// metering ledger that only accumulates spend for a possible future raise.
+func isFiniteBudget(task agent.Budget) bool {
+	return task.Tokens != agent.Unlimited || task.Turns != agent.Unlimited
 }
 
 // budgetBlocksClaim reports whether a worker must not claim a new intent: the

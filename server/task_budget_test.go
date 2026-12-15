@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
 )
@@ -158,5 +159,103 @@ func TestCreateTaskWithBudgetAndDBRaise(t *testing.T) {
 	}
 	if out.TaskTokens != 150000 || out.TaskTurns != 12 {
 		t.Fatalf("GREATEST floor semantics wrong: %+v", out)
+	}
+}
+
+// #6: a budget value above the 32-bit int range (2,147,483,647) must be accepted
+// on create — the insert params are cast to BIGINT — just as the raise path accepts
+// them.
+func TestCreateTaskAcceptsBigIntBudget(t *testing.T) {
+	skipWithoutDSN(t)
+
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	if m.pg == nil {
+		db.SkipNoPG(t)
+	}
+
+	const big = int64(3_000_000_000) // > 2,147,483,647 (max int4)
+	task, err := m.CreateTaskWithOptions("bigint-budget", "goal", db.TaskCreateOptions{
+		TaskBudgetTokens:   big,
+		IntentBudgetTokens: big,
+	})
+	if err != nil {
+		t.Fatalf("create with a >2.1B budget failed (int4 inference?): %v", err)
+	}
+	t.Cleanup(func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) })
+
+	taskID, err := strconv.ParseInt(task.ID, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := m.PG().GetTask(taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TaskBudgetTokens != big || got.IntentBudgetTokens != big {
+		t.Fatalf("big budget not round-tripped: task=%d intent=%d, want %d", got.TaskBudgetTokens, got.IntentBudgetTokens, big)
+	}
+}
+
+// #1: a runtime floor below a task's env-inherited cap must NOT be persisted as an
+// explicit override (which a reload would then enforce in place of the larger env
+// default). It stays inherited (NULL/0), so the effective cap survives a rebuild.
+func TestRaiseBudgetSubEnvFloorStaysInherited(t *testing.T) {
+	skipWithoutDSN(t)
+	t.Setenv("ARTEX_TASK_BUDGET_TOKENS", "1000000") // finite env cap, inherited by the task
+	t.Setenv("ARTEX_TASK_BUDGET_TURNS", "")
+	t.Setenv("ARTEX_INTENT_BUDGET_TOKENS", "")
+	t.Setenv("ARTEX_INTENT_BUDGET_TURNS", "")
+
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	if m.pg == nil {
+		db.SkipNoPG(t)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s := New(ctx, m, "", m.dir, m.dir)
+	t.Cleanup(func() { stopTestServer(t, s, cancel) })
+
+	// No per-task override → the task inherits the 1,000,000 env cap.
+	task, err := m.CreateTaskWithOptions("sub-env-floor", "goal", db.TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) })
+
+	h := s.Handler()
+	tok, err := signJWT(s.jwtKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("POST", "/api/tasks/"+task.ID+"/budget", bytes.NewBufferString(`{"task_budget_tokens":500000}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("raise expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	taskID, err := strconv.ParseInt(task.ID, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := m.PG().GetTask(taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TaskBudgetTokens != 0 {
+		t.Fatalf("sub-env floor persisted as override %d, want 0 (inherited)", got.TaskBudgetTokens)
+	}
+	// A ledger rebuilt from the reloaded override uses the env default, not 500k.
+	if tb, _ := agent.BudgetsFor(agent.TaskBudgetConfig{TaskTokens: got.TaskBudgetTokens}); tb.Tokens != 1000000 {
+		t.Fatalf("reload effective cap = %d, want the env default 1000000", tb.Tokens)
 	}
 }

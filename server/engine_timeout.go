@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -26,16 +27,60 @@ const (
 
 // ---------- settling state ----------
 
-func (e *Engine) isSettling(taskID string) bool {
-	v, _ := e.settling.Load(taskID)
-	b, _ := v.(bool)
-	return b
+// Settlement reasons. The settling flag is shared by budget-exhaustion and
+// deadline settlement; the reason lets a runtime budget raise fence an in-flight
+// BUDGET settle (so it does not go on to mark the task timed out) while never
+// disturbing a DEADLINE settle.
+const (
+	reasonBudget   = "budget"
+	reasonDeadline = "deadline"
+)
+
+// settleState is the value stored in e.settling while a settle sequence runs. gen
+// is a per-settle generation (from e.settleSeq): a budget raise bumps settling by
+// deleting this entry, so the settle's terminal commit, which checks that settling
+// still holds its own gen, sees it is gone and declines to mark the task terminal.
+type settleState struct {
+	reason string
+	gen    uint64
 }
 
-// markSettling flips settling on; returns true only for the first caller.
-func (e *Engine) markSettling(taskID string) bool {
-	_, loaded := e.settling.LoadOrStore(taskID, true)
-	return !loaded
+// settleLock returns the per-task mutex that serializes a settle's terminal commit
+// with a budget raise's supersede, so the fence is race-free rather than best-effort.
+func (e *Engine) settleLock(taskID string) *sync.Mutex {
+	v, _ := e.settleMu.LoadOrStore(taskID, new(sync.Mutex))
+	return v.(*sync.Mutex)
+}
+
+func (e *Engine) isSettling(taskID string) bool {
+	_, ok := e.settling.Load(taskID)
+	return ok
+}
+
+// markSettling flips settling on with the given reason; the returned settleState
+// identifies this settle (its generation) and first is true only for the caller
+// that actually installed it.
+func (e *Engine) markSettling(taskID, reason string) (settleState, bool) {
+	ss := settleState{reason: reason, gen: e.settleSeq.Add(1)}
+	actual, loaded := e.settling.LoadOrStore(taskID, ss)
+	if loaded {
+		cur, _ := actual.(settleState)
+		return cur, false
+	}
+	return ss, true
+}
+
+// settleSuperseded reports whether this settle (self) is no longer the live one:
+// settling was cleared (a sufficient budget raise, a revive, or a delete) or a
+// newer settle replaced it. Used by a budget settle to decline marking the task
+// terminal after a raise has fenced it.
+func (e *Engine) settleSuperseded(taskID string, self settleState) bool {
+	v, ok := e.settling.Load(taskID)
+	if !ok {
+		return true
+	}
+	cur, _ := v.(settleState)
+	return cur.gen != self.gen
 }
 
 // ---------- in-flight count (worker.Execute + planner.Plan), used for drain ----------
@@ -117,6 +162,7 @@ func (e *Engine) resetTimeoutRevival(taskID string) {
 // touches a task that is terminal again).
 func (e *Engine) resetSettledRun(taskID string) {
 	e.settling.Delete(taskID)
+	e.settleMu.Delete(taskID)
 	e.budgets.Delete(taskID)
 	if e.m != nil && e.m.pg != nil {
 		if n, err := strconv.ParseInt(taskID, 10, 64); err == nil {
@@ -236,7 +282,12 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 // task run budget is exhausted (budget.go) instead of the deadline: same sequence,
 // the final round carries the budget wrap-up words.
 func (e *Engine) settleTask(ctx context.Context, t *Task, budget bool) {
-	if !e.markSettling(t.ID) {
+	reason := reasonDeadline
+	if budget {
+		reason = reasonBudget
+	}
+	self, first := e.markSettling(t.ID, reason)
+	if !first {
 		return
 	}
 	if budget {
@@ -268,6 +319,14 @@ func (e *Engine) settleTask(ctx context.Context, t *Task, budget bool) {
 		if sleepCtx(ctx, 500*time.Millisecond) {
 			return // whole engine shutting down
 		}
+	}
+
+	// A sufficient runtime budget raise during the drain fences THIS budget settle:
+	// skip the final planner round and the terminal write so the raised task keeps
+	// running instead of being marked timed out. A deadline settle is never fenced.
+	if budget && e.settleSuperseded(t.ID, self) {
+		log.Printf("[budget] task %s: a sufficient budget raise superseded the settle during drain; task keeps running", t.ID)
+		return
 	}
 
 	// ⑤ one final planner round (task-timeout words, final goal judgment, no new intents).
@@ -312,7 +371,20 @@ func (e *Engine) settleTask(ctx context.Context, t *Task, budget bool) {
 	if e.m == nil {
 		return
 	}
+	// The terminal commit and a budget raise's supersede share the per-task settle
+	// lock, so the fence is race-free: either the raise's clear happens-before this
+	// check (settling no longer holds our generation → decline, the task keeps
+	// running) or after this commit (the raise then reconciles via the live ledger).
+	// A deadline settle never consults the fence and always commits.
+	mu := e.settleLock(t.ID)
+	mu.Lock()
+	if budget && e.settleSuperseded(t.ID, self) {
+		mu.Unlock()
+		log.Printf("[budget] task %s: a sufficient budget raise superseded the settle; not marking terminal", t.ID)
+		return
+	}
 	won, err := e.m.SetTaskStatusGuarded(t.ID, status, endReason)
+	mu.Unlock()
 	switch {
 	case err != nil:
 		log.Printf("[deadline] task %s failed to settle the terminal state: %v", t.ID, err)

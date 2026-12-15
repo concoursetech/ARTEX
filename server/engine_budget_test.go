@@ -35,13 +35,21 @@ func TestEngineBudgetPassthroughAndGate(t *testing.T) {
 	ctx, task := context.Background(), &Task{ID: "7"}
 	noSteer := func() (string, bool) { return "", false }
 	e := NewEngine(nil)
+	// No env budget: the task still gets a live Unlimited metering ledger (so a
+	// future raise sees real spend), but every gating decision is exactly as before.
 	ledger, stop := e.budgetStop(ctx, task)
-	wctx, meter := budgetIntent(ctx, ledger)
-	if stop || e.budgetBlocksClaim(task.ID) || budgetRoundCtx(ctx, ledger, false) != ctx || wctx != ctx || meter != nil {
-		t.Fatal("no budget: a decision or a context changed")
+	if ledger == nil {
+		t.Fatal("no budget: expected a live Unlimited metering ledger")
 	}
-	if block, _, _ := (steerHooks{drain: noSteer}).PreToolUse(ctx, "Bash", nil); block {
-		t.Fatal("no budget: a tool call was refused")
+	_, meter := budgetIntent(ctx, ledger)
+	if stop || e.budgetBlocksClaim(task.ID) || meter == nil {
+		t.Fatal("no budget: a decision changed or metering was skipped")
+	}
+	// A large spend meters into the Unlimited ledger but never sends the run to
+	// wrap-up or blocks a claim.
+	meter.Record(llm.Usage{InputTokens: 10_000_000})
+	if block, _, _ := (steerHooks{drain: noSteer, budget: meter}).PreToolUse(ctx, "Bash", nil); block || e.budgetBlocksClaim(task.ID) {
+		t.Fatal("no budget: a tool call or claim was refused on an Unlimited ledger")
 	}
 
 	t.Setenv("ARTEX_TASK_BUDGET_TOKENS", "100000")

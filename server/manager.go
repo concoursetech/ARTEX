@@ -89,6 +89,11 @@ type Task struct {
 	TargetGuard          *guard.Guard           `json:"-"` // planner and main-agent hooks: target gate only
 	notify               chan struct{}
 	lifecycleMu          sync.RWMutex
+	// budgetMu guards the four per-task budget override fields above after the task
+	// is published, so a multi-component runtime raise (which writes them under this
+	// lock) cannot be read as a mixed old/new view by the detail DTO or by ledger
+	// initialization. Use BudgetSnapshot / setBudgetOverrides, not the fields directly.
+	budgetMu sync.RWMutex
 	// Protected by Server.concMu until a local pause finishes cleanup and persistence.
 	localPauseIncomplete bool
 	llmMu                sync.RWMutex
@@ -144,6 +149,42 @@ func (t *Task) lifecycleSnapshot() taskLifecycleState {
 	t.lifecycleMu.RLock()
 	defer t.lifecycleMu.RUnlock()
 	return t.lifecycleSnapshotLocked()
+}
+
+// TaskBudgetSnapshot is a consistent read of a task's four per-task budget
+// overrides (0 = inherit the env default for that component).
+type TaskBudgetSnapshot struct {
+	TaskTokens, TaskTurns, IntentTokens, IntentTurns int64
+}
+
+// BudgetSnapshot reads the four per-task budget overrides atomically, so a
+// concurrent multi-component raise cannot be observed half-applied.
+func (t *Task) BudgetSnapshot() TaskBudgetSnapshot {
+	if t == nil {
+		return TaskBudgetSnapshot{}
+	}
+	t.budgetMu.RLock()
+	defer t.budgetMu.RUnlock()
+	return TaskBudgetSnapshot{
+		TaskTokens:   t.TaskBudgetTokens,
+		TaskTurns:    t.TaskBudgetTurns,
+		IntentTokens: t.IntentBudgetTokens,
+		IntentTurns:  t.IntentBudgetTurns,
+	}
+}
+
+// setBudgetOverrides writes the four per-task budget overrides atomically under
+// budgetMu, so BudgetSnapshot readers never see a mixed old/new view.
+func (t *Task) setBudgetOverrides(b pgdb.TaskBudget) {
+	if t == nil {
+		return
+	}
+	t.budgetMu.Lock()
+	defer t.budgetMu.Unlock()
+	t.TaskBudgetTokens = b.TaskTokens
+	t.TaskBudgetTurns = b.TaskTurns
+	t.IntentBudgetTokens = b.IntentTokens
+	t.IntentBudgetTurns = b.IntentTurns
 }
 
 func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
@@ -2559,12 +2600,10 @@ func (m *Manager) RaiseTaskBudget(id string, floors pgdb.TaskBudget) (pgdb.TaskB
 		return pgdb.TaskBudget{}, err
 	}
 	m.mu.Lock()
-	if t := m.tasks[id]; t != nil {
-		t.TaskBudgetTokens = out.TaskTokens
-		t.TaskBudgetTurns = out.TaskTurns
-		t.IntentBudgetTokens = out.IntentTokens
-		t.IntentBudgetTurns = out.IntentTurns
-	}
+	t := m.tasks[id]
 	m.mu.Unlock()
+	// Write the live overrides atomically under the task's budgetMu (not m.mu) so
+	// the detail DTO and ledger init read a consistent snapshot of all four fields.
+	t.setBudgetOverrides(out)
 	return out, nil
 }

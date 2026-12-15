@@ -343,7 +343,7 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 	}
 	if err := tx.QueryRow(`
 INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, task_budget_tokens, task_budget_turns, intent_budget_tokens, intent_budget_turns, plan_heartbeat_seconds, plan_quiet_mode, coverage_enabled, llm_rotate, target_gate, target_gate_opt_out, task_mode, coverage_profile, coverage_risk_classes, turbo)
-VALUES ($1,$2,$3,$4,$5,$6,$6,$7,NULLIF($18,0),NULLIF($19,0),NULLIF($20,0),NULLIF($21,0),$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+VALUES ($1,$2,$3,$4,$5,$6,$6,$7,NULLIF($18::bigint,0),NULLIF($19::bigint,0),NULLIF($20::bigint,0),NULLIF($21::bigint,0),$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
 RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, quietMode, coverageEnabled, rotate, t.TargetGate, targetGateOptOut, taskMode, coverageProfile, string(riskClassesJSON), opts.Turbo, opts.TaskBudgetTokens, opts.TaskBudgetTurns, opts.IntentBudgetTokens, opts.IntentBudgetTurns).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
 		return nil, err
 	}
@@ -1009,6 +1009,11 @@ type TaskBudget struct {
 // unchanged. The stored value is the per-task override read back when the ledger
 // is (re)built; NULL/0 still falls back to the env default. Returns the resulting
 // stored overrides.
+//
+// Callers MUST pass env-effective floors (agent.PersistFloors), not the raw
+// request floors: a floor at or below a component's env-inherited cap is passed as
+// 0 so it stays inherited (NULL) here, rather than being stored as a smaller
+// explicit override that a reload would then enforce in place of the env default.
 func (d *DB) RaiseTaskBudget(id int64, floors TaskBudget) (TaskBudget, error) {
 	var out TaskBudget
 	err := d.QueryRow(`

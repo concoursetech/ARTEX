@@ -151,6 +151,7 @@ func tokenTotalDTO(u db.TokenUsage) TokenTotalDTO {
 func taskDTO(t *Task, status string) TaskDTO {
 	lifecycle := t.lifecycleSnapshot()
 	llmState := t.llmStateSnapshot()
+	budget := t.BudgetSnapshot()
 	sourceIDs := make([]string, 0, len(lifecycle.SourceTaskIDs))
 	for _, id := range lifecycle.SourceTaskIDs {
 		sourceIDs = append(sourceIDs, i64s(id))
@@ -188,10 +189,10 @@ func taskDTO(t *Task, status string) TaskDTO {
 		PlanQuietMode:       t.PlanQuietMode,
 		TargetGate:          t.targetGate.Load(),
 		Turbo:               t.turbo.Load(),
-		TaskBudgetTokens:    t.TaskBudgetTokens,
-		TaskBudgetTurns:     t.TaskBudgetTurns,
-		IntentBudgetTokens:  t.IntentBudgetTokens,
-		IntentBudgetTurns:   t.IntentBudgetTurns,
+		TaskBudgetTokens:    budget.TaskTokens,
+		TaskBudgetTurns:     budget.TaskTurns,
+		IntentBudgetTokens:  budget.IntentTokens,
+		IntentBudgetTurns:   budget.IntentTurns,
 	}
 }
 

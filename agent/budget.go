@@ -134,50 +134,100 @@ type BudgetFloors struct {
 	TaskTokens, TaskTurns, IntentTokens, IntentTurns int64
 }
 
-// Raise applies the requested absolute floors to the ledger's task/intent caps.
-// A positive floor on a currently-Unlimited dimension sets that cap (the operator
-// introducing a budget where there was none); on a finite dimension it raises the
-// cap to the floor but never lowers it (a floor at or below the current finite cap
-// is a no-op). A finite task floor below the task's already-spent amount plus that
-// dimension's wrap-up reserve is rejected (the task could not afford even its
-// forced wrap-up). Any cap change clears the forced wrap-up flag so dispatch and
-// planning resume. Returns whether any cap changed. A nil ledger is a no-op.
+// raiseCap applies one absolute floor to one cap, the raise semantics shared by
+// the live ledger (Raise) and the persistence computation (PersistFloors): a
+// non-positive floor leaves the cap unchanged; a positive floor sets a currently-
+// Unlimited cap (introducing a budget where there was none) or raises a finite one
+// to the floor, but never lowers a finite cap.
+func raiseCap(cur, floor int64) int64 {
+	if floor <= 0 {
+		return cur
+	}
+	if cur == Unlimited || floor > cur {
+		return floor
+	}
+	return cur
+}
+
+// checkRaiseFloors rejects a finite task-dimension floor below current spend plus
+// that floor's wrap-up reserve (the task could not afford even its forced wrap-up).
+func checkRaiseFloors(f BudgetFloors, spent Spend) error {
+	if f.TaskTokens > 0 {
+		if need := spent.Tokens + max(f.TaskTokens*BudgetMarginPercent/100, BudgetMarginMinTokens); f.TaskTokens < need {
+			return fmt.Errorf("task token budget %d is below current spend plus wrap-up reserve (%d)", f.TaskTokens, need)
+		}
+	}
+	if f.TaskTurns > 0 {
+		if need := spent.Turns + max(f.TaskTurns*BudgetMarginPercent/100, BudgetMarginMinTurns); f.TaskTurns < need {
+			return fmt.Errorf("task turn budget %d is below current spend plus wrap-up reserve (%d)", f.TaskTurns, need)
+		}
+	}
+	return nil
+}
+
+// CanRaise reports whether Raise(f) would be accepted (every finite task floor at
+// or above current spend plus its wrap-up reserve) WITHOUT mutating the ledger. A
+// nil ledger always accepts. The runtime raise endpoint calls this to reject
+// before persisting, so a rejected raise changes nothing (live ledger, DB and DTO
+// all stay as they were).
+func (l *BudgetLedger) CanRaise(f BudgetFloors) error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return checkRaiseFloors(f, l.spent)
+}
+
+// Raise applies the requested absolute floors to the ledger's task/intent caps
+// (see raiseCap for the per-dimension semantics). A finite task floor below the
+// task's already-spent amount plus that dimension's wrap-up reserve is rejected.
+// Any cap change clears the forced wrap-up flag so dispatch and planning resume.
+// Returns whether any cap changed. A nil ledger is a no-op.
 func (l *BudgetLedger) Raise(f BudgetFloors) (bool, error) {
 	if l == nil {
 		return false, nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	// Reject a finite task-dimension floor below current spend + that floor's reserve.
-	if f.TaskTokens > 0 {
-		if need := l.spent.Tokens + max(f.TaskTokens*BudgetMarginPercent/100, BudgetMarginMinTokens); f.TaskTokens < need {
-			return false, fmt.Errorf("task token budget %d is below current spend plus wrap-up reserve (%d)", f.TaskTokens, need)
-		}
+	if err := checkRaiseFloors(f, l.spent); err != nil {
+		return false, err
 	}
-	if f.TaskTurns > 0 {
-		if need := l.spent.Turns + max(f.TaskTurns*BudgetMarginPercent/100, BudgetMarginMinTurns); f.TaskTurns < need {
-			return false, fmt.Errorf("task turn budget %d is below current spend plus wrap-up reserve (%d)", f.TaskTurns, need)
-		}
-	}
-	changed := false
-	raise := func(cur, floor int64) int64 {
-		if floor <= 0 {
-			return cur
-		}
-		if cur == Unlimited || floor > cur { // set an uncapped dimension, or raise a finite one; never lower a finite cap
-			changed = true
-			return floor
-		}
-		return cur
-	}
-	l.task.Tokens = raise(l.task.Tokens, f.TaskTokens)
-	l.task.Turns = raise(l.task.Turns, f.TaskTurns)
-	l.intent.Tokens = raise(l.intent.Tokens, f.IntentTokens)
-	l.intent.Turns = raise(l.intent.Turns, f.IntentTurns)
+	task := Budget{raiseCap(l.task.Tokens, f.TaskTokens), raiseCap(l.task.Turns, f.TaskTurns)}
+	intent := Budget{raiseCap(l.intent.Tokens, f.IntentTokens), raiseCap(l.intent.Turns, f.IntentTurns)}
+	changed := task != l.task || intent != l.intent
+	l.task, l.intent = task, intent
 	if changed {
 		l.wrapup = false
 	}
 	return changed, nil
+}
+
+// PersistFloors maps a runtime raise's absolute floors to the per-task override
+// values to STORE, computed from the env-inherited effective caps. A component
+// whose floor does not exceed its effective (env) cap stays inherited (0 = unset),
+// so a reload keeps using the env default instead of a smaller explicit override
+// (the bug of storing a sub-env floor and lowering the cap on the next rebuild). A
+// component whose floor exceeds its effective cap, or introduces a cap where the
+// env is unset, is stored as that raised cap. Persistence still takes GREATEST
+// against any existing stored override, so this is idempotent and never lowers.
+func PersistFloors(f BudgetFloors) BudgetFloors {
+	envTask, envIntent := BudgetsFromEnv()
+	persist := func(envCap, floor int64) int64 {
+		if floor <= 0 {
+			return 0
+		}
+		if eff := raiseCap(envCap, floor); eff != envCap {
+			return eff
+		}
+		return 0 // floor does not exceed the env effective cap → stay inherited (null)
+	}
+	return BudgetFloors{
+		TaskTokens:   persist(envTask.Tokens, f.TaskTokens),
+		TaskTurns:    persist(envTask.Turns, f.TaskTurns),
+		IntentTokens: persist(envIntent.Tokens, f.IntentTokens),
+		IntentTurns:  persist(envIntent.Turns, f.IntentTurns),
+	}
 }
 
 // TaskBudget reports the ledger's current task and intent caps (Unlimited stays
@@ -209,6 +259,18 @@ func NewBudgetLedger(task, intent Budget) *BudgetLedger {
 	if task == NewBudget(0, 0) && intent == NewBudget(0, 0) {
 		return nil
 	}
+	return &BudgetLedger{task: task, intent: intent}
+}
+
+// NewMeteringLedger always returns a live ledger, even when both caps are
+// Unlimited, so every task has one stable per-task accounting object that meters
+// all of its spend from the first run. An Unlimited ledger never gates (State
+// permits dispatch and planning, HardExhausted stays false); it exists only so a
+// later runtime Raise sees the real accumulated spend instead of a one-time
+// database snapshot, and so spend from runs that were already in flight when a
+// cap is first introduced still reaches the live ledger. Use this (not
+// NewBudgetLedger) wherever metering must be unconditional.
+func NewMeteringLedger(task, intent Budget) *BudgetLedger {
 	return &BudgetLedger{task: task, intent: intent}
 }
 

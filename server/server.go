@@ -2047,9 +2047,11 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	if req.TimeoutSeconds < 0 {
 		req.TimeoutSeconds = 0
 	}
-	if req.TaskBudgetTokens < 0 || req.TaskBudgetTurns < 0 || req.IntentBudgetTokens < 0 || req.IntentBudgetTurns < 0 {
-		writeErr(w, 400, "budget values must be non-negative (0 or omitted = use the env default for that component)")
-		return
+	for _, v := range []int64{req.TaskBudgetTokens, req.TaskBudgetTurns, req.IntentBudgetTokens, req.IntentBudgetTurns} {
+		if v < 0 || v > maxTaskBudgetValue {
+			writeErr(w, 400, fmt.Sprintf("budget values must be between 0 and %d (0 or omitted = use the env default for that component)", maxTaskBudgetValue))
+			return
+		}
 	}
 	if len(req.SourceTaskIDs) > db.MaxTaskSourceCount {
 		writeErr(w, 400, fmt.Sprintf("at most %d source tasks may be selected", db.MaxTaskSourceCount))
@@ -5259,22 +5261,35 @@ func (s *Server) raiseTaskBudgetHandler(w http.ResponseWriter, r *http.Request) 
 		TaskTokens: req.TaskBudgetTokens, TaskTurns: req.TaskBudgetTurns,
 		IntentTokens: req.IntentBudgetTokens, IntentTurns: req.IntentBudgetTurns,
 	}
-	// Raise the live ledger first: it validates the floor against current spend and
-	// clears any budget-induced forced wrap-up. Only persist once it is accepted, so
-	// a rejected raise changes nothing. A floor below spend+reserve is a 409 conflict.
+	// Ordering so a rejected or failed write changes nothing (ledger, DB and DTO
+	// never disagree after the call): (1) validate the floor against current spend
+	// WITHOUT mutating the live ledger → 409 if below spend+reserve; (2) persist the
+	// per-task override to Postgres, computing the stored value from the env-inherited
+	// effective caps so a floor at or below a component's env default stays inherited
+	// (never stored as a smaller override that a reload would then enforce); (3) only
+	// then publish the live ledger raise + clear any budget settle + notify.
 	if s.engine != nil {
-		if err := s.engine.RaiseTaskBudget(t, floors); err != nil {
+		if err := s.engine.ValidateRaise(t, floors); err != nil {
 			writeErr(w, 409, err.Error())
 			return
 		}
 	}
+	persist := agent.PersistFloors(floors)
 	stored, err := s.m.RaiseTaskBudget(id, db.TaskBudget{
-		TaskTokens: req.TaskBudgetTokens, TaskTurns: req.TaskBudgetTurns,
-		IntentTokens: req.IntentBudgetTokens, IntentTurns: req.IntentBudgetTurns,
+		TaskTokens: persist.TaskTokens, TaskTurns: persist.TaskTurns,
+		IntentTokens: persist.IntentTokens, IntentTurns: persist.IntentTurns,
 	})
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
+	}
+	if s.engine != nil {
+		// Persist succeeded; apply the live raise. A spend race since validation
+		// could in theory reject here, but the DB is now authoritative and the live
+		// ledger reconciles on its next rebuild, so do not fail the request.
+		if err := s.engine.RaiseTaskBudget(t, floors); err != nil {
+			log.Printf("[budget] task %s: live ledger raise after persist did not apply: %v", id, err)
+		}
 	}
 	if s.engine != nil {
 		s.engine.emitActivity(t, db.Activity{
