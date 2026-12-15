@@ -24,7 +24,7 @@ import (
 
 // serverVersion is reported in initialize; release images set it with
 // -ldflags "-X main.serverVersion=<tag>".
-var serverVersion = "0.3.0"
+var serverVersion = "0.4.0"
 
 const (
 	protocolVersion  = "2024-11-05"
@@ -192,8 +192,11 @@ func newMCPServer(client *apiClient) *mcpServer {
 				Annotations: ro,
 			},
 			{
-				Name:        "artex_get_task",
-				Description: "Get detailed metadata and status for a single ARTEX task.",
+				Name: "artex_get_task",
+				Description: "Get detailed metadata and status for a single ARTEX task. Includes a " +
+					"`coverage_gaps` summary (untested risk classes and open gaps from the coverage " +
+					"ledger): a task with 0 findings but unexamined risk classes is an incomplete run, " +
+					"not a clean pass.",
 				InputSchema: obj(map[string]any{"task_id": str("numeric task ID")}, "task_id"),
 				Annotations: ro,
 			},
@@ -497,6 +500,77 @@ func taskArg(rawArgs json.RawMessage) (string, error) {
 	return validateNumericID(a.TaskID, "task_id")
 }
 
+// coverageSummary fetches a task's coverage ledger and returns a compact gap
+// summary, so an operator reading a task sees untested risk classes next to the
+// findings count — "0 findings" is not a clean pass while classes are unexamined
+// (the ARTEX coverage ledger, not the finding count, is the completeness signal).
+// It never fails the caller: any error, or a task without coverage tracking,
+// yields a {"tracked": false} note.
+func (s *mcpServer) coverageSummary(ctx context.Context, id string) map[string]any {
+	body, err := s.client.do(ctx, http.MethodGet, "/api/tasks/"+id+"/coverage", nil)
+	if err != nil {
+		return map[string]any{"tracked": false, "note": "coverage ledger not available for this task"}
+	}
+	var c struct {
+		Enabled bool `json:"enabled"`
+		Gaps    []struct {
+			Kind     string `json:"kind"`
+			RiskArea string `json:"risk_area"`
+		} `json:"gaps"`
+		Unexamined   []string `json:"unexamined"`
+		Completeness *struct {
+			Complete bool   `json:"complete"`
+			State    string `json:"state"`
+			Caveat   string `json:"caveat"`
+		} `json:"completeness"`
+	}
+	if err := json.Unmarshal([]byte(body), &c); err != nil {
+		return map[string]any{"tracked": false, "note": "coverage ledger not parseable"}
+	}
+	if !c.Enabled {
+		return map[string]any{"tracked": false, "note": "asset coverage is disabled for this task"}
+	}
+	untested := c.Unexamined
+	if untested == nil {
+		untested = []string{}
+	}
+	out := map[string]any{
+		"tracked":                   true,
+		"untested_risk_classes":     untested,
+		"untested_risk_class_count": len(untested),
+		"open_gap_count":            len(c.Gaps),
+	}
+	if c.Completeness != nil {
+		out["completeness_state"] = c.Completeness.State
+		out["complete"] = c.Completeness.Complete
+	}
+	switch {
+	case len(untested) > 0:
+		out["warning"] = fmt.Sprintf("%d risk class(es) were never tested; a 0-finding result is NOT a clean pass until these are covered. Read artex_get_task_report for detail.", len(untested))
+	case c.Completeness != nil && !c.Completeness.Complete:
+		out["warning"] = "the run did not complete normally (" + c.Completeness.State + "); unexamined classes and open gaps were not covered."
+	}
+	return out
+}
+
+// withCoverageGaps splices the coverage summary into a task JSON object under
+// "coverage_gaps". On any parse/marshal error it returns the task JSON unchanged,
+// so enrichment never breaks the tool.
+func withCoverageGaps(taskJSON string, summary map[string]any) string {
+	dec := json.NewDecoder(strings.NewReader(taskJSON))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil {
+		return taskJSON
+	}
+	m["coverage_gaps"] = summary
+	b, err := json.Marshal(m)
+	if err != nil {
+		return taskJSON
+	}
+	return string(b)
+}
+
 func validateNumericID(raw, label string) (string, error) {
 	s := strings.TrimSpace(raw)
 	n, err := strconv.ParseInt(s, 10, 64)
@@ -526,7 +600,14 @@ func (s *mcpServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 		if err != nil {
 			return "", err
 		}
-		return s.client.do(ctx, http.MethodGet, "/api/tasks/"+id, nil)
+		raw, err := s.client.do(ctx, http.MethodGet, "/api/tasks/"+id, nil)
+		if err != nil {
+			return "", err
+		}
+		// Enrich with a coverage-gap summary so untested risk classes appear next
+		// to the findings count. A task with 0 findings but unexamined risk
+		// classes is an incomplete run, not a clean pass.
+		return withCoverageGaps(raw, s.coverageSummary(ctx, id)), nil
 	case "artex_create_task":
 		var a struct {
 			Name            string             `json:"name"`
