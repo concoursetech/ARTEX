@@ -164,3 +164,138 @@ func TestMCPStdioServeFullProtocolAndTools(t *testing.T) {
 		t.Fatalf("seen paths = %#v, want %#v", seenPaths, wantPaths)
 	}
 }
+
+func TestTemplateTaskControlAndCredentialTools(t *testing.T) {
+	var seen []string
+	bodies := map[string]map[string]any{}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.Method + " " + r.URL.RequestURI()
+		seen = append(seen, key)
+		if r.Body != nil && r.Method != http.MethodGet {
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
+				bodies[key] = body
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/task-templates":
+			_, _ = w.Write([]byte(`{"templates":[{"id":7,"name":"tpl","description":"tpl desc https://app.test","goal":"tpl goal","category_id":3,` +
+				`"intercept_rules":[{"enabled":true,"action":"allow","kind":"exact_domain","pattern":"app.test","note":""}]}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer ts.Close()
+
+	client, err := newAPIClient(ts.URL, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newMCPServer(client)
+	call := func(name, args string) (string, error) {
+		return srv.callTool(context.Background(), name, json.RawMessage(args))
+	}
+
+	// Create from a template, with accounts and a timeout; Turbo is not passed.
+	if _, err := call("artex_create_task", `{"template_id":"7","name":"run","timeout_minutes":90,"llm_profile_ids":[1],"source_task_ids":["4"],`+
+		`"target_gate":true,"credentials":[{"domain":"app.test","username":"a@x.test","password":"pw","note":"applicant"}]}`); err != nil {
+		t.Fatalf("create from template: %v", err)
+	}
+	create := bodies["POST /api/tasks"]
+	if create["description"] != "tpl desc https://app.test" || create["goal"] != "tpl goal" || create["category_id"] != float64(3) {
+		t.Errorf("template fields not copied: %#v", create)
+	}
+	if create["turbo"] != false || create["timeout_seconds"] != float64(5400) || create["target_gate"] != true {
+		t.Errorf("unexpected safety fields: %#v", create)
+	}
+	if rules, _ := create["intercept_rules"].([]any); len(rules) != 1 {
+		t.Errorf("template rules not copied: %#v", create["intercept_rules"])
+	}
+	if creds, _ := create["credentials"].([]any); len(creds) != 1 || creds[0].(map[string]any)["password"] != "pw" {
+		t.Errorf("credentials not passed: %#v", create["credentials"])
+	}
+
+	// Explicit arguments override the template.
+	if _, err := call("artex_create_task", `{"template_id":"7","goal":"override goal","turbo":true,"intercept_rules":[]}`); err != nil {
+		t.Fatalf("create with overrides: %v", err)
+	}
+	if b := bodies["POST /api/tasks"]; b["goal"] != "override goal" || b["turbo"] != true {
+		t.Errorf("overrides not applied: %#v", b)
+	}
+
+	// PATCH sends only the fields passed.
+	if _, err := call("artex_update_task_template", `{"template_id":"7","goal":"new goal"}`); err != nil {
+		t.Fatalf("update template: %v", err)
+	}
+	if b := bodies["PATCH /api/task-templates/7"]; len(b) != 1 || b["goal"] != "new goal" {
+		t.Errorf("template patch should carry only goal: %#v", b)
+	}
+
+	mustOK := []struct{ name, args string }{
+		{"artex_create_task_template", `{"name":"n","description":"d","goal":"g","intercept_rules":[{"action":"block","kind":"domain_suffix","pattern":"prod.test"}]}`},
+		{"artex_list_task_templates", `{}`},
+		{"artex_list_task_goals", `{"task_id":"5"}`},
+		{"artex_edit_goal", `{"task_id":"5","goal_id":"8","text":"clarified goal"}`},
+		{"artex_list_task_intents", `{"task_id":"5"}`},
+		{"artex_control_intent", `{"task_id":"5","intent_id":"12","action":"resume"}`},
+		{"artex_control_task", `{"task_id":"5","action":"pause"}`},
+		{"artex_list_pending_approvals", `{"task_id":"5"}`},
+		{"artex_list_pending_approvals", `{}`},
+		{"artex_list_task_credentials", `{"task_id":"5"}`},
+		{"artex_add_task_credential", `{"task_id":"5","domain":"app.test","username":"b@x.test","password":"pw2"}`},
+	}
+	for _, c := range mustOK {
+		if _, err := call(c.name, c.args); err != nil {
+			t.Errorf("%s: %v", c.name, err)
+		}
+	}
+	if b := bodies["POST /api/task-templates"]; b["intercept_rules"].([]any)[0].(map[string]any)["enabled"] != true {
+		t.Errorf("omitted rule enabled should default to true: %#v", b)
+	}
+	if b := bodies["POST /api/tasks/5/credentials"]; b["username"] != "b@x.test" || b["password"] != "pw2" {
+		t.Errorf("credential body: %#v", b)
+	}
+
+	// Rejected before any HTTP call.
+	before := len(seen)
+	mustFail := []struct{ name, args string }{
+		{"artex_control_intent", `{"task_id":"5","intent_id":"12","action":"cancel"}`},
+		{"artex_control_task", `{"task_id":"5","action":"delete"}`},
+		{"artex_edit_goal", `{"task_id":"5","goal_id":"../1","text":"x"}`},
+		{"artex_update_task_template", `{"template_id":"7"}`},
+		{"artex_add_task_credential", `{"task_id":"5","domain":"","username":"u"}`},
+		{"artex_create_task", `{"description":"d"}`},
+		{"artex_create_task", `{"description":"d","goal":"g","source_task_ids":["x"]}`},
+	}
+	for _, c := range mustFail {
+		if _, err := call(c.name, c.args); err == nil {
+			t.Errorf("%s %s: expected an error", c.name, c.args)
+		}
+	}
+	if len(seen) != before {
+		t.Errorf("invalid calls reached the server: %v", seen[before:])
+	}
+
+	want := []string{
+		"GET /api/task-templates",
+		"POST /api/tasks",
+		"GET /api/task-templates",
+		"POST /api/tasks",
+		"PATCH /api/task-templates/7",
+		"POST /api/task-templates",
+		"GET /api/task-templates",
+		"GET /api/tasks/5/goals",
+		"PATCH /api/tasks/5/goals/8",
+		"GET /api/exploration/intents?task=5",
+		"POST /api/tasks/5/intents/12/control",
+		"POST /api/tasks/5/control",
+		"GET /api/intercept/task/5?status=pending&page=1&size=100",
+		"GET /api/intercept/pending",
+		"GET /api/tasks/5/credentials",
+		"POST /api/tasks/5/credentials",
+	}
+	if strings.Join(seen, "|") != strings.Join(want, "|") {
+		t.Fatalf("seen = %#v\nwant = %#v", seen, want)
+	}
+}
