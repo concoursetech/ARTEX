@@ -10,7 +10,23 @@ go build -trimpath -o artex-mcp-server ./cmd/artex-mcp-server
 
 ## Run from the published image
 
-Each release tag publishes a multi-arch image (`linux/amd64`, `linux/arm64`) to `ghcr.io/concoursetech/artex-mcp-server:<tag>`, built from `Dockerfile.mcp-server`. Nothing needs to be installed except Docker. Pin the tag in `.mcp.json`:
+Each release tag publishes a multi-arch image (`linux/amd64`, `linux/arm64`) to Concourse's shared ECR as `954020871891.dkr.ecr.us-east-1.amazonaws.com/artex/mcp-server:<tag>`, built from `Dockerfile.mcp-server`. Tags are immutable. Pulling needs Docker and a Concourse AWS sign-in: the `ContainerRegistryRead` permission set, which every staff account has. The `artex` server in the `concourse-deploy` plugin logs in and pulls for you. To do it by hand, add this profile to `~/.aws/config` (it reuses the `[sso-session concourse]` that the registry setup script writes), then sign in and log Docker in once:
+
+```ini
+[profile concourse-containers]
+sso_session    = concourse
+sso_account_id = 954020871891
+sso_role_name  = ContainerRegistryRead
+region         = us-east-1
+```
+
+```bash
+aws sso login --profile concourse-containers
+aws ecr get-login-password --profile concourse-containers --region us-east-1 |
+  docker login --username AWS --password-stdin 954020871891.dkr.ecr.us-east-1.amazonaws.com
+```
+
+Then pin the tag in `.mcp.json`:
 
 ```json
 {
@@ -22,7 +38,7 @@ Each release tag publishes a multi-arch image (`linux/amd64`, `linux/arm64`) to 
         "run", "-i", "--rm",
         "--add-host=host.docker.internal:host-gateway",
         "-e", "ARTEX_URL", "-e", "ARTEX_TOKEN",
-        "ghcr.io/concoursetech/artex-mcp-server:v1.0.0"
+        "954020871891.dkr.ecr.us-east-1.amazonaws.com/artex/mcp-server:v1.0.0"
       ],
       "env": {
         "ARTEX_URL": "${ARTEX_URL:-http://host.docker.internal:28787}",

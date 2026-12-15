@@ -9,6 +9,12 @@ on:
 permissions:
   contents: read
 
+# Images go to Concourse's shared ECR. The publisher role trusts only this
+# repository's v* tags (concourse-stable terraform/envs/production/container-registry.tf).
+env:
+  ECR_REGISTRY: 954020871891.dkr.ecr.us-east-1.amazonaws.com
+  ECR_PUBLISHER_ROLE: arn:aws:iam::954020871891:role/concourse-artex-image-publisher
+
 jobs:
   # ① Frontend static export (once), reused by the cross-compiled platform builds
   frontend:
@@ -159,7 +165,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
+      id-token: write # GitHub OIDC for the shared ECR publisher role
     strategy:
       matrix:
         include:
@@ -170,22 +176,36 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Log in to GitHub Container Registry
+      - name: AWS credentials for the shared ECR
         if: github.event_name == 'push'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          role-to-assume: ${{ env.ECR_PUBLISHER_ROLE }}
+          aws-region: us-east-1
+      - name: Log in to the shared ECR
+        if: github.event_name == 'push'
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
+      # ECR tags are immutable: a rerun after a successful push skips the build
+      # instead of failing on the existing tag.
+      - name: Skip a tag already in ECR
+        id: exists
+        if: github.event_name == 'push'
+        env:
+          REPO: artex/${{ matrix.name }}
+        run: |
+          if aws ecr describe-images --repository-name "$REPO" --image-ids "imageTag=${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "$REPO:${GITHUB_REF_NAME} is already in ECR"
+          fi
       - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         id: meta
         with:
-          images: ghcr.io/${{ github.repository_owner }}/artex-${{ matrix.name }}
+          images: ${{ env.ECR_REGISTRY }}/artex/${{ matrix.name }}
           tags: |
             type=ref,event=tag
             type=semver,pattern={{version}}
-            type=raw,value=latest
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        if: steps.exists.outputs.skip != 'true'
         with:
           context: .
           file: ${{ matrix.dockerfile }}
@@ -198,51 +218,54 @@ jobs:
             ARTEX_REVISION=${{ github.sha }}
           provenance: true
           sbom: true
-      - name: Verify the image pulls anonymously
+      - name: Verify the image is in ECR
         if: github.event_name == 'push'
         env:
-          OWNER: ${{ github.repository_owner }}
-        run: |
-          tag="${GITHUB_REF_NAME}"
-          image="ghcr.io/${OWNER,,}/artex-${{ matrix.name }}:${tag}"
-          cfg="$(mktemp -d)"
-          for attempt in 1 2 3; do
-            if DOCKER_CONFIG="$cfg" docker manifest inspect "$image" >/dev/null; then
-              exit 0
-            fi
-            sleep 10
-          done
-          echo "anonymous pull of $image is denied; set the package visibility to Public" >&2
-          exit 1
+          REPO: artex/${{ matrix.name }}
+        run: aws ecr describe-images --repository-name "$REPO" --image-ids "imageTag=${GITHUB_REF_NAME}" --query 'imageDetails[0].imageDigest' --output text
 
   # ④b The stdio MCP server for external MCP clients (docs/MCP_SERVER.md), so
-  # .mcp.json can pin `docker run -i --rm ghcr.io/<owner>/artex-mcp-server:<tag>`
+  # .mcp.json can pin `docker run -i --rm <shared ECR>/artex/mcp-server:<tag>`
   # instead of each user building the binary.
   mcp-server-image:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
+      id-token: write # GitHub OIDC for the shared ECR publisher role
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Log in to GitHub Container Registry
+      - name: AWS credentials for the shared ECR
         if: github.event_name == 'push'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          role-to-assume: ${{ env.ECR_PUBLISHER_ROLE }}
+          aws-region: us-east-1
+      - name: Log in to the shared ECR
+        if: github.event_name == 'push'
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
+      # ECR tags are immutable: a rerun after a successful push skips the build
+      # instead of failing on the existing tag.
+      - name: Skip a tag already in ECR
+        id: exists
+        if: github.event_name == 'push'
+        env:
+          REPO: artex/mcp-server
+        run: |
+          if aws ecr describe-images --repository-name "$REPO" --image-ids "imageTag=${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "$REPO:${GITHUB_REF_NAME} is already in ECR"
+          fi
       - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         id: meta
         with:
-          images: ghcr.io/${{ github.repository_owner }}/artex-mcp-server
+          images: ${{ env.ECR_REGISTRY }}/artex/mcp-server
           tags: |
             type=ref,event=tag
             type=semver,pattern={{version}}
-            type=raw,value=latest
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        if: steps.exists.outputs.skip != 'true'
         with:
           context: .
           file: Dockerfile.mcp-server
@@ -261,23 +284,13 @@ jobs:
             | docker run -i --rm -e ARTEX_URL=http://127.0.0.1:1 artex-mcp-server:smoke)"
           echo "$out"
           grep -q '"serverInfo"' <<<"$out"
-      - name: Verify the image pulls anonymously
+      - name: Verify the image is in ECR
         if: github.event_name == 'push'
         env:
-          OWNER: ${{ github.repository_owner }}
-        run: |
-          image="ghcr.io/${OWNER,,}/artex-mcp-server:${GITHUB_REF_NAME}"
-          cfg="$(mktemp -d)"
-          for attempt in 1 2 3; do
-            if DOCKER_CONFIG="$cfg" docker manifest inspect "$image" >/dev/null; then
-              exit 0
-            fi
-            sleep 10
-          done
-          echo "anonymous pull of $image is denied; set the package visibility to Public" >&2
-          exit 1
+          REPO: artex/mcp-server
+        run: aws ecr describe-images --repository-name "$REPO" --image-ids "imageTag=${GITHUB_REF_NAME}" --query 'imageDetails[0].imageDigest' --output text
 
-  # ⑤ Multi-arch image → push to GitHub Container Registry (and optionally Docker Hub
+  # ⑤ Multi-arch image → push to the shared ECR as artex/server (and optionally Docker Hub
   #    when DOCKERHUB_ENABLED is set to 'true' alongside DOCKERHUB_IMAGE and
   #    DOCKERHUB_USERNAME / DOCKERHUB_TOKEN secrets). Dry runs (workflow_dispatch)
   #    build both platforms without logging in or pushing.
@@ -286,18 +299,32 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
+      id-token: write # GitHub OIDC for the shared ECR publisher role
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Log in to GitHub Container Registry
+      - name: AWS credentials for the shared ECR
         if: github.event_name == 'push'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          role-to-assume: ${{ env.ECR_PUBLISHER_ROLE }}
+          aws-region: us-east-1
+      - name: Log in to the shared ECR
+        if: github.event_name == 'push'
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
+      # ECR tags are immutable: a rerun after a successful push skips the build
+      # instead of failing on the existing tag.
+      - name: Skip a tag already in ECR
+        id: exists
+        if: github.event_name == 'push'
+        env:
+          REPO: artex/server
+        run: |
+          if aws ecr describe-images --repository-name "$REPO" --image-ids "imageTag=${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "$REPO:${GITHUB_REF_NAME} is already in ECR"
+          fi
       - name: Log in to Docker Hub
         if: github.event_name == 'push' && vars.DOCKERHUB_ENABLED == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -308,13 +335,13 @@ jobs:
         id: meta
         with:
           images: |
-            ghcr.io/${{ github.repository }}
+            ${{ env.ECR_REGISTRY }}/artex/server
             ${{ vars.DOCKERHUB_ENABLED == 'true' && vars.DOCKERHUB_IMAGE || '' }}
           tags: |
             type=ref,event=tag
             type=semver,pattern={{version}}
-            type=raw,value=latest
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        if: steps.exists.outputs.skip != 'true'
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -329,20 +356,8 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      # A brand-new GHCR package starts private: the push succeeds, but an
-      # anonymous pull is denied until the package visibility is set to Public.
-      # Use an empty Docker config so the registry login above cannot mask it.
-      - name: Verify the image pulls anonymously
+      - name: Verify the image is in ECR
         if: github.event_name == 'push'
-        run: |
-          repo="${GITHUB_REPOSITORY,,}"
-          tag="${GITHUB_REF_NAME}"
-          cfg="$(mktemp -d)"
-          for attempt in 1 2 3; do
-            if DOCKER_CONFIG="$cfg" docker manifest inspect "ghcr.io/${repo}:${tag}" >/dev/null; then
-              exit 0
-            fi
-            sleep 10
-          done
-          echo "anonymous pull of ghcr.io/${repo}:${tag} is denied; set the package visibility to Public" >&2
-          exit 1
+        env:
+          REPO: artex/server
+        run: aws ecr describe-images --repository-name "$REPO" --image-ids "imageTag=${GITHUB_REF_NAME}" --query 'imageDetails[0].imageDigest' --output text

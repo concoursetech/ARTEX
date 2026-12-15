@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.7.4] - 2026-12-15
+
+### Changed
+
+- Release images move from GHCR to Concourse's shared ECR (`954020871891.dkr.ecr.us-east-1.amazonaws.com`): `artex/server`, `artex/runner`, `artex/worker`, `artex/egress-proxy` and `artex/mcp-server`, tagged `vX.Y.Z` and `X.Y.Z` (no `latest`; ECR tags are immutable). The workflow pushes through the `concourse-artex-image-publisher` OIDC role, which trusts only this repository's `v*` tags, and skips a tag that is already in ECR, so a rerun does not fail. The v0.7.3 images were pushed to GHCR as private packages, which nobody could pull. Pulling needs a Concourse AWS sign-in (docs/MCP_SERVER.md). `docker-compose.ghcr.yml` and the Helm chart still point at the upstream images.
+
 ## [0.7.3] - 2026-12-14
 
 ### Added
