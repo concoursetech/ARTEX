@@ -29,9 +29,21 @@ func (e *Engine) budgetFor(taskID string) (*agent.BudgetLedger, error) {
 	}
 	created := agent.NewMeteringLedger(agent.BudgetsFor(e.taskBudgetConfig(taskID)))
 	if err := e.seedBudget(taskID, created); err != nil {
-		// Leave the cache empty so a later successful read can restore the total.
-		log.Printf("[budget] task %s: %v", taskID, err)
-		return nil, err
+		task, intent := created.TaskBudget()
+		if isFiniteBudget(task) || isFiniteBudget(intent) {
+			// A gating ledger must not run without its prior spend, or it could
+			// under-count against a real cap and skip or over-run wrap-up. Leave the
+			// cache empty so a later successful read restores the total.
+			log.Printf("[budget] task %s: %v", taskID, err)
+			return nil, err
+		}
+		// An all-Unlimited metering ledger never gates, so missing historical spend
+		// is harmless. Proceeding (rather than propagating the error) keeps a
+		// transient llm_usage failure from blocking admission or cancelling work
+		// during settlement for a task that has no budget at all — the pre-budget
+		// behaviour for unlimited tasks. The total is simply unknown until a later
+		// read reseeds; a raise that introduces a cap first goes through here again.
+		log.Printf("[budget] task %s: proceeding with an unmetered unlimited ledger (spend total unknown): %v", taskID, err)
 	}
 	v, _ := e.budgets.LoadOrStore(taskID, created)
 	return v.(*agent.BudgetLedger), nil
