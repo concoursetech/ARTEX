@@ -628,12 +628,15 @@ func ClassifyHTTPAction(toolName string, input json.RawMessage, renderedText str
 		}
 	}
 	if renderedText != "" {
+		// Header values (X-Forwarded-For, Origin, Referer) are sent to the
+		// server, not requested, so they name no host to baseline or lease.
+		scanned := maskHeaderValues(renderedText)
 		var l targetList
-		l.scan(renderedText)
+		l.scan(scanned)
 		for _, t := range l.targets {
 			addHost(t.Host)
 		}
-		for _, raw := range scriptURLRe.FindAllString(renderedText, 16) {
+		for _, raw := range scriptURLRe.FindAllString(scanned, 16) {
 			if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
 				addHost(u.Hostname())
 			}
