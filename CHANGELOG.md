@@ -4,9 +4,27 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-14
+
 ### Added
 
 - Release tags publish `ghcr.io/<owner>/artex-mcp-server`, a multi-arch image of the stdio MCP server, so `.mcp.json` can run it with `docker run -i --rm` instead of a locally built binary (docs/MCP_SERVER.md). The image reports the release tag as its MCP server version.
+- **MCP server: templates, goals, intents, approvals and credentials.** `artex_list_task_templates`, `artex_create_task_template` and `artex_update_task_template` stage tasks without starting them; `artex_create_task` accepts `template_id`, credentials, intercept rules, timeout, LLM profiles, source tasks and target gate. `artex_list_task_goals`, `artex_edit_goal` (revives a finished task), `artex_list_task_intents`, `artex_control_intent` and `artex_control_task` (pause and resume only) cover stuck tasks. `artex_list_pending_approvals` is read-only: approving stays in the web UI. `artex_list_task_credentials` (passwords masked) and `artex_add_task_credential`. MCP-created tasks now send `turbo: false` unless the caller asks for turbo, and every ID argument must be a positive integer. Server version 0.2.0.
+- **Android:** a deterministic APK static surface extractor (#1477), an exact SOCKS5 ADB endpoint allowance and worker ADB relay (#1483), a pinned adb shim, task ADB broker and ADB protocol filter (#1489), and ingestion of the APK surface into assets, the coverage ledger and the frontier (#1494, migration 0038).
+- **Coverage:** an entry-vector dimension, device-required cells, and frontier seeding limited to declared scope (#1490, migration 0037).
+
+### Changed
+
+- The release workflow publishes the runner, worker and egress-proxy images under the repository owner's GHCR namespace instead of a fixed one, so a fork's release can push them. Deployment defaults (`docker-compose.ghcr.yml`, the Helm chart) still point at the upstream images.
+
+### Fixed
+
+- **Client-address and origin header values are no longer read as targets.** `-H 'X-Forwarded-For: 1.2.3.4'`, other forwarded-client headers, `Origin`, `Referer` and `--referer` no longer declare their value as a target, ask for approval, or trip the stateful guard's baseline check. Host and other headers are still scanned, and a value the shell could expand is not masked.
+- Approving a host stored as a legacy `/32` or `/128` CIDR row promotes that row instead of adding a twin, so the scope banner stops asking again (#1496).
+- A runner call that ends on its own context returns `ErrRunnerCanceled` instead of looking like a runner outage that paused the task (#1493).
+- Restoring an archived task nulls intercept references to rules or conversations deleted while it was archived, instead of failing on the foreign key (#1442).
+- Sandbox egress is enforced on `target_fingerprint`, with tighter scope and workspace checks (#1481).
+- Web: preferences controls are linked to their translated labels (#1449), and theme preset colors are read from their own CSS rules (#1446).
 
 ## [0.7.2] - 2026-12-14
 

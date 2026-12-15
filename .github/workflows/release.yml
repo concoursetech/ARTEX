@@ -180,7 +180,7 @@ jobs:
       - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         id: meta
         with:
-          images: ghcr.io/baarai/artex-${{ matrix.name }}
+          images: ghcr.io/${{ github.repository_owner }}/artex-${{ matrix.name }}
           tags: |
             type=ref,event=tag
             type=semver,pattern={{version}}
@@ -200,9 +200,11 @@ jobs:
           sbom: true
       - name: Verify the image pulls anonymously
         if: github.event_name == 'push'
+        env:
+          OWNER: ${{ github.repository_owner }}
         run: |
           tag="${GITHUB_REF_NAME}"
-          image="ghcr.io/baarai/artex-${{ matrix.name }}:${tag}"
+          image="ghcr.io/${OWNER,,}/artex-${{ matrix.name }}:${tag}"
           cfg="$(mktemp -d)"
           for attempt in 1 2 3; do
             if DOCKER_CONFIG="$cfg" docker manifest inspect "$image" >/dev/null; then
