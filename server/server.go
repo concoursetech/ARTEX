@@ -1983,15 +1983,22 @@ func truncateReply(s string) string {
 }
 
 type createTaskReq struct {
-	Name                 string   `json:"name,omitempty"` // optional task name; omitted/empty = unnamed
-	CategoryID           *int64   `json:"category_id,omitempty"`
-	Description          string   `json:"description"`
-	Goal                 string   `json:"goal"`
-	LLMProfileID         *int64   `json:"llm_profile_id,omitempty"`  // the LLM profile to run this task on; omitted/null = use the active profile
-	LLMProfileIDs        []int64  `json:"llm_profile_ids,omitempty"` // ordered task-level profile chain; the first entry takes effect initially
-	SourceTaskIDs        []string `json:"source_task_ids,omitempty"` // direct, read-only inherited source tasks
-	CompanyIDs           []int64  `json:"company_ids,omitempty"`     // links the company scope and snapshots its current assets; does not copy assets or force intent generation
-	TimeoutSeconds       int      `json:"timeout_seconds"`
+	Name           string   `json:"name,omitempty"` // optional task name; omitted/empty = unnamed
+	CategoryID     *int64   `json:"category_id,omitempty"`
+	Description    string   `json:"description"`
+	Goal           string   `json:"goal"`
+	LLMProfileID   *int64   `json:"llm_profile_id,omitempty"`  // the LLM profile to run this task on; omitted/null = use the active profile
+	LLMProfileIDs  []int64  `json:"llm_profile_ids,omitempty"` // ordered task-level profile chain; the first entry takes effect initially
+	SourceTaskIDs  []string `json:"source_task_ids,omitempty"` // direct, read-only inherited source tasks
+	CompanyIDs     []int64  `json:"company_ids,omitempty"`     // links the company scope and snapshots its current assets; does not copy assets or force intent generation
+	TimeoutSeconds int      `json:"timeout_seconds"`
+	// Optional per-task run budget overrides (tokens/turns), set at task creation.
+	// 0/omitted = use the process-wide ARTEX_*_BUDGET_* env default for that
+	// component. Must be non-negative. Mirrors timeout_seconds.
+	TaskBudgetTokens     int64    `json:"task_budget_tokens,omitempty"`
+	TaskBudgetTurns      int64    `json:"task_budget_turns,omitempty"`
+	IntentBudgetTokens   int64    `json:"intent_budget_tokens,omitempty"`
+	IntentBudgetTurns    int64    `json:"intent_budget_turns,omitempty"`
 	LLMRotate            *bool    `json:"llm_rotate"`                  // distribute worker intents across the ordered profiles
 	PlanHeartbeatSeconds int      `json:"plan_heartbeat_seconds"`      // planner heartbeat interval (seconds); 0/omitted = default 600 (10min); floor = default = 600, lower values are raised to 600
 	PlanQuietMode        *bool    `json:"plan_quiet_mode,omitempty"`   // planner quiet-mode switch (#86); omitted = default on; false = edge rounds always plan
@@ -2039,6 +2046,12 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	if req.TimeoutSeconds < 0 {
 		req.TimeoutSeconds = 0
 	}
+	for _, v := range []int64{req.TaskBudgetTokens, req.TaskBudgetTurns, req.IntentBudgetTokens, req.IntentBudgetTurns} {
+		if v < 0 || v > maxTaskBudgetValue {
+			writeErr(w, 400, fmt.Sprintf("budget values must be between 0 and %d (0 or omitted = use the env default for that component)", maxTaskBudgetValue))
+			return
+		}
+	}
 	if len(req.SourceTaskIDs) > db.MaxTaskSourceCount {
 		writeErr(w, 400, fmt.Sprintf("at most %d source tasks may be selected", db.MaxTaskSourceCount))
 		return
@@ -2077,6 +2090,10 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds, PlanQuietMode: req.PlanQuietMode,
+		TaskBudgetTokens:    req.TaskBudgetTokens,
+		TaskBudgetTurns:     req.TaskBudgetTurns,
+		IntentBudgetTokens:  req.IntentBudgetTokens,
+		IntentBudgetTurns:   req.IntentBudgetTurns,
 		CoverageEnabled:     req.CoverageEnabled,
 		TaskMode:            req.TaskMode,
 		CoverageProfile:     req.CoverageProfile,
@@ -5191,3 +5208,8 @@ func (s *Server) extendTaskHandler(w http.ResponseWriter, r *http.Request) {
 		"remaining_seconds": remS,
 	})
 }
+
+// maxTaskBudgetValue bounds a single per-task budget value from the create API,
+// guarding against absurd values (and keeping the ledger's token/turn math well
+// clear of overflow). The ::bigint casts on insert let values above int32 through.
+const maxTaskBudgetValue = int64(1) << 42 // ~4.4e12 tokens/turns, far above any real run

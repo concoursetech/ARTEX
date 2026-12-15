@@ -299,3 +299,105 @@ func TestTemplateTaskControlAndCredentialTools(t *testing.T) {
 		t.Fatalf("seen = %#v\nwant = %#v", seen, want)
 	}
 }
+
+// artex_extend_task_timeout hits the right route with the right payload and
+// validates its arguments.
+func TestMCPExtendTaskTimeoutTool(t *testing.T) {
+	var seen []string
+	var bodies []map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Method+" "+r.URL.Path)
+		var b map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		bodies = append(bodies, b)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer ts.Close()
+
+	client, err := newAPIClient(ts.URL, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newMCPServer(client)
+	ctx := context.Background()
+
+	// tools/list exposes the extend tool.
+	found := false
+	for _, tl := range srv.tools {
+		if tl.Name == "artex_extend_task_timeout" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("artex_extend_task_timeout missing from tools/list")
+	}
+
+	// Valid call.
+	if _, err := srv.callTool(ctx, "artex_extend_task_timeout", json.RawMessage(`{"task_id":"12","seconds":900}`)); err != nil {
+		t.Fatalf("extend: %v", err)
+	}
+
+	// Validation errors never reach the HTTP server.
+	for _, tc := range []struct {
+		tool, args, wantMsg string
+	}{
+		{"artex_extend_task_timeout", `{"task_id":"12","seconds":5000}`, "between 1 and 3600"},
+		{"artex_extend_task_timeout", `{"task_id":"0","seconds":10}`, "positive integer"},
+	} {
+		_, err := srv.callTool(ctx, tc.tool, json.RawMessage(tc.args))
+		if err == nil || !strings.Contains(err.Error(), tc.wantMsg) {
+			t.Fatalf("%s(%s): err=%v, want containing %q", tc.tool, tc.args, err, tc.wantMsg)
+		}
+	}
+
+	want := []string{"POST /api/tasks/12/extend"}
+	if strings.Join(seen, "|") != strings.Join(want, "|") {
+		t.Fatalf("seen paths = %#v, want %#v", seen, want)
+	}
+	if bodies[0]["seconds"] != float64(900) {
+		t.Fatalf("extend payload wrong: %#v", bodies[0])
+	}
+}
+
+func TestCreateTaskForwardsPerTaskBudget(t *testing.T) {
+	var body map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/tasks" {
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"9","status":"created"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer ts.Close()
+	client, err := newAPIClient(ts.URL, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newMCPServer(client)
+	call := func(args string) (string, error) {
+		return srv.callTool(context.Background(), "artex_create_task", json.RawMessage(args))
+	}
+
+	// All four budget fields reach the POST body; a zero component is omitted.
+	if _, err := call(`{"description":"d","goal":"g","task_budget_tokens":30000000,"task_budget_turns":1000,"intent_budget_tokens":3000000,"intent_budget_turns":0}`); err != nil {
+		t.Fatalf("create with budget: %v", err)
+	}
+	if body["task_budget_tokens"] != float64(30000000) || body["task_budget_turns"] != float64(1000) || body["intent_budget_tokens"] != float64(3000000) {
+		t.Errorf("budget fields not forwarded: %#v", body)
+	}
+	if _, present := body["intent_budget_turns"]; present {
+		t.Errorf("a zero budget component should be omitted, got %#v", body["intent_budget_turns"])
+	}
+
+	// Out-of-range is rejected before any task is started.
+	body = nil
+	if _, err := call(`{"description":"d","goal":"g","task_budget_tokens":4398046511105}`); err == nil {
+		t.Errorf("expected an error for a budget above the max")
+	}
+	if body != nil {
+		t.Errorf("an over-range budget must not start a task, but a POST body was sent: %#v", body)
+	}
+}

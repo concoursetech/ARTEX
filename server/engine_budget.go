@@ -10,15 +10,17 @@ import (
 )
 
 // Hierarchical run budgets (agent/budget.go), off unless an ARTEX_*_BUDGET_* env
-// var is set. Every helper here is a no-op when budgetFor returns nil.
+// var or a per-task create-time override gives a finite cap. Every helper here is
+// a no-op when budgetFor returns nil (an all-Unlimited task has no ledger).
 
-// budgetFor returns the task's budget ledger, created on first use from the env;
-// nil when no budget is configured (passthrough).
+// budgetFor returns the task's budget ledger, created on first use from the
+// per-task create-time config (falling back to the env default per component);
+// nil when no budget is configured for the task (passthrough, all-Unlimited).
 func (e *Engine) budgetFor(taskID string) (*agent.BudgetLedger, error) {
 	if v, ok := e.budgets.Load(taskID); ok {
 		return v.(*agent.BudgetLedger), nil
 	}
-	created := agent.NewBudgetLedger(agent.BudgetsFromEnv())
+	created := agent.NewBudgetLedger(agent.BudgetsFor(e.taskBudgetConfig(taskID)))
 	if err := e.seedBudget(taskID, created); err != nil {
 		// Leave the cache empty so a later successful read can restore the total.
 		log.Printf("[budget] task %s: %v", taskID, err)
@@ -26,6 +28,27 @@ func (e *Engine) budgetFor(taskID string) (*agent.BudgetLedger, error) {
 	}
 	v, _ := e.budgets.LoadOrStore(taskID, created)
 	return v.(*agent.BudgetLedger), nil
+}
+
+// taskBudgetConfig returns the task's per-task budget overrides, each 0 meaning
+// "use the env default for that component" (BudgetsFor). It falls back to an
+// all-zero config (pure env, identical to today) when the task is not resolvable:
+// no manager, or a task that is not registered (e.g. unit tests that construct a
+// bare *Task and meter it directly).
+func (e *Engine) taskBudgetConfig(taskID string) agent.TaskBudgetConfig {
+	if e == nil || e.m == nil {
+		return agent.TaskBudgetConfig{}
+	}
+	t, ok := e.m.Task(taskID)
+	if !ok || t == nil {
+		return agent.TaskBudgetConfig{}
+	}
+	return agent.TaskBudgetConfig{
+		TaskTokens:   t.TaskBudgetTokens,
+		TaskTurns:    t.TaskBudgetTurns,
+		IntentTokens: t.IntentBudgetTokens,
+		IntentTurns:  t.IntentBudgetTurns,
+	}
 }
 
 // seedBudget rebuilds spent tokens and turns from llm_usage for every new

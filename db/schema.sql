@@ -559,6 +559,11 @@ CREATE TABLE IF NOT EXISTS tasks (
     company_id     BIGINT REFERENCES companies(id) ON DELETE SET NULL,
     parent_ref     TEXT,
     timeout_seconds INTEGER NOT NULL DEFAULT 0,
+    -- Optional per-task run budget overrides (NULL/0 = use the ARTEX_*_BUDGET_* env default for that component).
+    task_budget_tokens   BIGINT,
+    task_budget_turns    BIGINT,
+    intent_budget_tokens BIGINT,
+    intent_budget_turns  BIGINT,
     plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 300,
     plan_quiet_mode BOOLEAN NOT NULL DEFAULT true,
     coverage_enabled BOOLEAN NOT NULL DEFAULT true,
@@ -586,6 +591,12 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS target_gate_opt_out BOOLEAN NOT NULL 
 -- turbo. false (default) = every request waits for an operator. Also added by migration 0031.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS turbo BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS llm_rotate BOOLEAN NOT NULL DEFAULT false;
+-- Optional per-task run budget overrides; backfills old databases. NULL/0 = use the
+-- process-wide ARTEX_*_BUDGET_* env default for that component (see agent/budget.go). Also added by migration 0039.
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS task_budget_tokens   BIGINT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS task_budget_turns    BIGINT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS intent_budget_tokens BIGINT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS intent_budget_turns  BIGINT;
 -- Concurrency-limit hold state; backfills old databases. true=queued due to the concurrency limit, auto-starts when a slot frees up.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false;
 -- Asset coverage feature switch; backfills old databases. true (default)=compute/show test coverage, auto-accumulate test scope,

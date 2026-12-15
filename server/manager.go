@@ -68,7 +68,14 @@ type Task struct {
 	CompanyIDs        []int64 `json:"company_ids,omitempty"`
 	Status            string  `json:"status"` // persisted lifecycle status (done/failed/timeout are terminal; empty/other is derived from runtime state)
 	// Task-level timeout (see docs/task-timeout-and-settle-design.md). DeadlineAt/FirstRunAt are unix seconds, 0 = unset/not yet run.
-	TimeoutSeconds       int                    `json:"timeout_seconds"`
+	TimeoutSeconds int `json:"timeout_seconds"`
+	// Optional per-task run budget overrides (see agent/budget.go), set at task
+	// creation. 0 = use the process-wide ARTEX_*_BUDGET_* env default for that
+	// component. Write-once at creation (not mutated at runtime).
+	TaskBudgetTokens     int64                  `json:"task_budget_tokens"`
+	TaskBudgetTurns      int64                  `json:"task_budget_turns"`
+	IntentBudgetTokens   int64                  `json:"intent_budget_tokens"`
+	IntentBudgetTurns    int64                  `json:"intent_budget_turns"`
 	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner heartbeat trigger interval (seconds)
 	PlanQuietMode        bool                   `json:"plan_quiet_mode"`        // planner quiet-mode switch (#86), editable mid-run
 	CoverageEnabled      bool                   `json:"coverage_enabled"`       // asset coverage feature switch (fixed at creation, on by default)
@@ -1231,6 +1238,10 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		SourceTaskIDs:  append([]int64(nil), pt.SourceTaskIDs...),
 		CompanyIDs:     append([]int64(nil), pt.CompanyIDs...),
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
+		TaskBudgetTokens:    pt.TaskBudgetTokens,
+		TaskBudgetTurns:     pt.TaskBudgetTurns,
+		IntentBudgetTokens:  pt.IntentBudgetTokens,
+		IntentBudgetTurns:   pt.IntentBudgetTurns,
 		PlanQuietMode:       pt.PlanQuietMode,
 		CoverageEnabled:     pt.CoverageEnabled,
 		TaskMode:            pt.TaskMode,

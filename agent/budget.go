@@ -101,6 +101,31 @@ func BudgetsFromEnv() (task, intent Budget) {
 		NewBudget(env("ARTEX_INTENT_BUDGET_TOKENS"), env("ARTEX_INTENT_BUDGET_TURNS"))
 }
 
+// TaskBudgetConfig carries a task's optional per-task budget overrides. Each
+// field is a raw configured value: >0 overrides that single component, while 0
+// (or less) means "use the env default for that component". Mirrors the per-task
+// TIMEOUT: a value chosen at creation, else the process-wide env default.
+type TaskBudgetConfig struct {
+	TaskTokens, TaskTurns, IntentTokens, IntentTurns int64
+}
+
+// BudgetsFor builds the task and intent budgets, using the per-task override for
+// each component when set (>0) and otherwise the env default from BudgetsFromEnv.
+// With an all-zero config it returns exactly BudgetsFromEnv, so a task with no
+// per-task budget behaves identically to today.
+func BudgetsFor(cfg TaskBudgetConfig) (task, intent Budget) {
+	envTask, envIntent := BudgetsFromEnv()
+	override := func(perTask, envCap int64) int64 {
+		if perTask > 0 {
+			return perTask
+		}
+		return envCap // already an effective cap (Unlimited when the env is unset)
+	}
+	task = Budget{override(cfg.TaskTokens, envTask.Tokens), override(cfg.TaskTurns, envTask.Turns)}
+	intent = Budget{override(cfg.IntentTokens, envIntent.Tokens), override(cfg.IntentTurns, envIntent.Turns)}
+	return task, intent
+}
+
 // BudgetLedger meters one task. The total is restored from llm_usage when the
 // ledger is created, including after a restart. Per-worker averages are not.
 type BudgetLedger struct {
