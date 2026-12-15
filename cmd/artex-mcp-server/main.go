@@ -202,24 +202,29 @@ func newMCPServer(client *apiClient) *mcpServer {
 				Description: "Create AND IMMEDIATELY START a new ARTEX task (ARTEX has no draft state). " +
 					"Either pass description and goal, or a template_id whose description, goal, category and task-level " +
 					"intercept rules are copied (explicit arguments override the template). Optional: test-account " +
-					"credentials, timeout, LLM profile chain, source tasks, target gate, and Turbo. Turbo defaults to OFF " +
-					"here (the server default is on): pass turbo=true only to auto-accept approval requests.",
+					"credentials, timeout, per-task token/turn budgets, LLM profile chain, source tasks, target gate, and " +
+					"Turbo. Turbo defaults to OFF here (the server default is on): pass turbo=true only to auto-accept " +
+					"approval requests. Per-task budgets are set only at creation; 0/omitted uses the ARTEX_*_BUDGET_* env default.",
 				InputSchema: obj(map[string]any{
-					"name":             str("optional display name for the task"),
-					"template_id":      str("optional numeric task template ID to copy description, goal, category and intercept rules from"),
-					"description":      str("target scope, context, and instructions (required unless template_id is given)"),
-					"goal":             str("primary security testing objective (required unless template_id is given)"),
-					"task_mode":        map[string]any{"type": "string", "enum": []string{"goal", "coverage"}, "description": "optional execution mode (default goal)"},
-					"coverage_profile": map[string]any{"type": "string", "enum": []string{"web_api", "auth_access", "recon_surface"}, "description": "optional coverage profile when task_mode is coverage"},
-					"category_id":      map[string]any{"type": "integer", "minimum": 1, "description": "optional task category ID (overrides the template's)"},
-					"credentials":      credentialsSchema,
-					"intercept_rules":  interceptRulesSchema,
-					"timeout_minutes":  map[string]any{"type": "integer", "minimum": 0, "description": "optional task timeout in minutes; 0 or omitted = no limit"},
-					"llm_profile_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer", "minimum": 1}, "description": "optional ordered LLM profile chain; the first entry is used initially"},
-					"llm_rotate":       map[string]any{"type": "boolean", "description": "optional: rotate worker intents across llm_profile_ids"},
-					"source_task_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "optional numeric IDs of earlier tasks whose results this task inherits read-only"},
-					"target_gate":      map[string]any{"type": "boolean", "description": "optional approval gate for new targets; omitted = server default (on when intercept rules are set)"},
-					"turbo":            map[string]any{"type": "boolean", "description": "optional: auto-accept approval requests; default false"},
+					"name":                 str("optional display name for the task"),
+					"template_id":          str("optional numeric task template ID to copy description, goal, category and intercept rules from"),
+					"description":          str("target scope, context, and instructions (required unless template_id is given)"),
+					"goal":                 str("primary security testing objective (required unless template_id is given)"),
+					"task_mode":            map[string]any{"type": "string", "enum": []string{"goal", "coverage"}, "description": "optional execution mode (default goal)"},
+					"coverage_profile":     map[string]any{"type": "string", "enum": []string{"web_api", "auth_access", "recon_surface"}, "description": "optional coverage profile when task_mode is coverage"},
+					"category_id":          map[string]any{"type": "integer", "minimum": 1, "description": "optional task category ID (overrides the template's)"},
+					"credentials":          credentialsSchema,
+					"intercept_rules":      interceptRulesSchema,
+					"timeout_minutes":      map[string]any{"type": "integer", "minimum": 0, "description": "optional task timeout in minutes; 0 or omitted = no limit"},
+					"llm_profile_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "integer", "minimum": 1}, "description": "optional ordered LLM profile chain; the first entry is used initially"},
+					"llm_rotate":           map[string]any{"type": "boolean", "description": "optional: rotate worker intents across llm_profile_ids"},
+					"source_task_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "optional numeric IDs of earlier tasks whose results this task inherits read-only"},
+					"target_gate":          map[string]any{"type": "boolean", "description": "optional approval gate for new targets; omitted = server default (on when intercept rules are set)"},
+					"turbo":                map[string]any{"type": "boolean", "description": "optional: auto-accept approval requests; default false"},
+					"task_budget_tokens":   budgetField("task token budget for the whole task"),
+					"task_budget_turns":    budgetField("task turn budget for the whole task"),
+					"intent_budget_tokens": budgetField("per-worker-run token budget"),
+					"intent_budget_turns":  budgetField("per-worker-run turn budget"),
 				}),
 				Annotations: wr,
 			},
@@ -375,6 +380,18 @@ func newMCPServer(client *apiClient) *mcpServer {
 	}
 }
 
+// maxTaskBudgetValue mirrors the server's per-task budget bound (server.go);
+// a value above it is rejected by the create API, so reject it here too.
+const maxTaskBudgetValue = int64(1) << 42
+
+// budgetField describes one optional per-task budget component (0 = env default).
+func budgetField(desc string) map[string]any {
+	return map[string]any{
+		"type": "integer", "minimum": 0, "maximum": maxTaskBudgetValue,
+		"description": "optional " + desc + "; 0/omitted = ARTEX_*_BUDGET_* env default",
+	}
+}
+
 // credentialsSchema describes test accounts passed at task creation.
 var credentialsSchema = map[string]any{
 	"type":        "array",
@@ -527,9 +544,25 @@ func (s *mcpServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			SourceTaskIDs   []string           `json:"source_task_ids"`
 			TargetGate      *bool              `json:"target_gate"`
 			Turbo           *bool              `json:"turbo"`
+			// Per-task run budgets, set only at creation; 0/omitted = env default.
+			TaskBudgetTokens   int64 `json:"task_budget_tokens"`
+			TaskBudgetTurns    int64 `json:"task_budget_turns"`
+			IntentBudgetTokens int64 `json:"intent_budget_tokens"`
+			IntentBudgetTurns  int64 `json:"intent_budget_turns"`
 		}
 		if err := json.Unmarshal(rawArgs, &a); err != nil {
 			return "", fmt.Errorf("invalid arguments: %w", err)
+		}
+		for _, b := range []struct {
+			name string
+			v    int64
+		}{
+			{"task_budget_tokens", a.TaskBudgetTokens}, {"task_budget_turns", a.TaskBudgetTurns},
+			{"intent_budget_tokens", a.IntentBudgetTokens}, {"intent_budget_turns", a.IntentBudgetTurns},
+		} {
+			if b.v < 0 || b.v > maxTaskBudgetValue {
+				return "", fmt.Errorf("%s must be between 0 and %d (0 = env default)", b.name, maxTaskBudgetValue)
+			}
 		}
 		description, goal := strings.TrimSpace(a.Description), strings.TrimSpace(a.Goal)
 		categoryID := a.CategoryID
@@ -614,6 +647,18 @@ func (s *mcpServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 		}
 		if a.TargetGate != nil {
 			payload["target_gate"] = *a.TargetGate
+		}
+		if a.TaskBudgetTokens > 0 {
+			payload["task_budget_tokens"] = a.TaskBudgetTokens
+		}
+		if a.TaskBudgetTurns > 0 {
+			payload["task_budget_turns"] = a.TaskBudgetTurns
+		}
+		if a.IntentBudgetTokens > 0 {
+			payload["intent_budget_tokens"] = a.IntentBudgetTokens
+		}
+		if a.IntentBudgetTurns > 0 {
+			payload["intent_budget_turns"] = a.IntentBudgetTurns
 		}
 		return s.client.do(ctx, http.MethodPost, "/api/tasks", payload)
 	case "artex_list_findings":

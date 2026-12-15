@@ -359,3 +359,45 @@ func TestMCPExtendTaskTimeoutTool(t *testing.T) {
 		t.Fatalf("extend payload wrong: %#v", bodies[0])
 	}
 }
+
+func TestCreateTaskForwardsPerTaskBudget(t *testing.T) {
+	var body map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/tasks" {
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"9","status":"created"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer ts.Close()
+	client, err := newAPIClient(ts.URL, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newMCPServer(client)
+	call := func(args string) (string, error) {
+		return srv.callTool(context.Background(), "artex_create_task", json.RawMessage(args))
+	}
+
+	// All four budget fields reach the POST body; a zero component is omitted.
+	if _, err := call(`{"description":"d","goal":"g","task_budget_tokens":30000000,"task_budget_turns":1000,"intent_budget_tokens":3000000,"intent_budget_turns":0}`); err != nil {
+		t.Fatalf("create with budget: %v", err)
+	}
+	if body["task_budget_tokens"] != float64(30000000) || body["task_budget_turns"] != float64(1000) || body["intent_budget_tokens"] != float64(3000000) {
+		t.Errorf("budget fields not forwarded: %#v", body)
+	}
+	if _, present := body["intent_budget_turns"]; present {
+		t.Errorf("a zero budget component should be omitted, got %#v", body["intent_budget_turns"])
+	}
+
+	// Out-of-range is rejected before any task is started.
+	body = nil
+	if _, err := call(`{"description":"d","goal":"g","task_budget_tokens":4398046511105}`); err == nil {
+		t.Errorf("expected an error for a budget above the max")
+	}
+	if body != nil {
+		t.Errorf("an over-range budget must not start a task, but a POST body was sent: %#v", body)
+	}
+}
