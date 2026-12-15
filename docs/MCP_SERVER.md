@@ -8,6 +8,33 @@
 go build -trimpath -o artex-mcp-server ./cmd/artex-mcp-server
 ```
 
+## Run from the published image
+
+Each release tag publishes a multi-arch image (`linux/amd64`, `linux/arm64`) to `ghcr.io/concoursetech/artex-mcp-server:<tag>`, built from `Dockerfile.mcp-server`. Nothing needs to be installed except Docker. Pin the tag in `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "artex": {
+      "type": "stdio",
+      "command": "docker",
+      "args": [
+        "run", "-i", "--rm",
+        "--add-host=host.docker.internal:host-gateway",
+        "-e", "ARTEX_URL", "-e", "ARTEX_TOKEN",
+        "ghcr.io/concoursetech/artex-mcp-server:v1.0.0"
+      ],
+      "env": {
+        "ARTEX_URL": "${ARTEX_URL:-http://host.docker.internal:28787}",
+        "ARTEX_TOKEN": "${ARTEX_TOKEN:-}"
+      }
+    }
+  }
+}
+```
+
+Inside the container `127.0.0.1` is the container itself, so an ARTEX server on your machine is `http://host.docker.internal:<port>`. `--add-host=host.docker.internal:host-gateway` makes that name resolve on Linux as well as Docker Desktop. `-e NAME` without a value passes the variable through from the client's environment, so the token never appears in the arguments.
+
 ## Configuration
 
 | Environment variable | Required | Description |

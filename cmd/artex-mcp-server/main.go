@@ -22,10 +22,13 @@ import (
 	"github.com/Autumn-27/artex/config"
 )
 
+// serverVersion is reported in initialize; release images set it with
+// -ldflags "-X main.serverVersion=<tag>".
+var serverVersion = "0.2.0"
+
 const (
 	protocolVersion  = "2024-11-05"
 	serverName       = "artex-mcp-server"
-	serverVersion    = "0.2.0"
 	maxRPCRequest    = 1 << 20 // 1 MiB
 	maxHTTPBodyBytes = 512 << 10
 	defaultTimeout   = 30 * time.Second
