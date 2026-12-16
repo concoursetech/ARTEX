@@ -367,3 +367,64 @@ jobs:
         env:
           REPO: artex/server
         run: aws ecr describe-images --repository-name "$REPO" --image-ids "imageTag=${GITHUB_REF_NAME}" --query 'imageDetails[0].imageDigest' --output text
+
+  # ⑥ After the MCP package publishes, propose the matching pin bump in the plugin
+  # that ships the ARTEX MCP server (concoursetech/ccc-marketplace,
+  # plugins/concourse-compliance/scripts/artex-mcp-launch). It only opens/refreshes a
+  # pull request there — a person reviews and merges, so the exact pin stays deliberate.
+  # Real releases only; the dry run (workflow_dispatch) never publishes a package to pin.
+  mcp-pin-bump:
+    needs: mcp-server-npm
+    # Real releases only, and only once the file-sync App is wired up: FILE_SYNC_APP_ID is a
+    # repository variable (an App ID is not a secret), so this job-level `if` can read it and
+    # skip cleanly until setup is done — environment-scoped vars are not visible here. Until
+    # then the job is skipped rather than failing a release after the package has published.
+    if: github.event_name == 'push' && vars.FILE_SYNC_APP_ID != ''
+    runs-on: ubuntu-latest
+    # The App's private key (FILE_SYNC_APP_PRIVATE_KEY) is a secret in this environment,
+    # restricted to this repository's main, so a workflow on another ref cannot read it.
+    environment: marketplace-sync
+    permissions:
+      contents: read
+    steps:
+      # Pinned to a commit: this step handles a credential that can push to another repo.
+      - name: Mint a token for the marketplace repository
+        id: token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.FILE_SYNC_APP_ID }}
+          private-key: ${{ secrets.FILE_SYNC_APP_PRIVATE_KEY }}
+          owner: concoursetech
+          repositories: ccc-marketplace
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Check out the marketplace repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: concoursetech/ccc-marketplace
+          token: ${{ steps.token.outputs.token }}
+      - name: Bump the ARTEX MCP pin to this release
+        env:
+          LAUNCH: plugins/concourse-compliance/scripts/artex-mcp-launch
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          # Rewrite only the default in VERSION="${ARTEX_MCP_VERSION:-X}". The override
+          # env var and the error-message example are left untouched.
+          perl -0pi -e 's/(VERSION="\$\{ARTEX_MCP_VERSION:-)[^"}]+(\}")/${1}'"$version"'${2}/' "$LAUNCH"
+          grep -q "ARTEX_MCP_VERSION:-${version}}" "$LAUNCH" \
+            || { echo "::error::pin not rewritten to ${version} in $LAUNCH"; exit 1; }
+      - name: Open or refresh the pin-bump pull request
+        uses: concoursetech/actions/open-sync-pr@v1
+        with:
+          token: ${{ steps.token.outputs.token }}
+          branch: bot/artex-mcp-pin
+          paths: plugins/concourse-compliance/scripts/artex-mcp-launch
+          title: "concourse-compliance: pin ARTEX MCP to ${{ github.ref_name }}"
+          commit-message: "concourse-compliance: pin ARTEX MCP to ${{ github.ref_name }}"
+          body: >-
+            Automated by the ARTEX release workflow when
+            `@concoursetech/artex-mcp-server@${{ github.ref_name }}` was published to
+            CodeArtifact. Bumps the default version the launch script installs. This
+            branch is rebuilt on every release; the pin lives in the ARTEX repo's
+            release, so change it there, not on this branch. Safe to merge once the
+            package is published (the release job that opened this has already done so).
