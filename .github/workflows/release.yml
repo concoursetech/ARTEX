@@ -370,8 +370,9 @@ jobs:
 
   # ⑥ After the MCP package publishes, propose the matching pin bump in the plugin
   # that ships the ARTEX MCP server (concoursetech/ccc-marketplace,
-  # plugins/concourse-compliance/scripts/artex-mcp-launch). It only opens/refreshes a
-  # pull request there — a person reviews and merges, so the exact pin stays deliberate.
+  # plugins/concourse-compliance/scripts/artex-mcp-launch). It opens/refreshes one pull
+  # request there and turns on GitHub auto-merge, so the bump merges once ccc-marketplace's
+  # required Validate checks pass — the CI gate keeps the pin honest without a manual merge.
   # Real releases only; the dry run (workflow_dispatch) never publishes a package to pin.
   mcp-pin-bump:
     needs: mcp-server-npm
@@ -421,10 +422,15 @@ jobs:
           paths: plugins/concourse-compliance/scripts/artex-mcp-launch
           title: "concourse-compliance: pin ARTEX MCP to ${{ github.ref_name }}"
           commit-message: "concourse-compliance: pin ARTEX MCP to ${{ github.ref_name }}"
+          # Native auto-merge: GitHub merges once main's required Validate checks pass. It is
+          # bound to this run's commit and acts only when this run opens or updates the PR, so
+          # a maintainer who turns auto-merge off is not overruled until the next release.
+          merge: auto
+          merge-method: squash
           body: >-
             Automated by the ARTEX release workflow when
             `@concoursetech/artex-mcp-server@${{ github.ref_name }}` was published to
-            CodeArtifact. Bumps the default version the launch script installs. This
-            branch is rebuilt on every release; the pin lives in the ARTEX repo's
-            release, so change it there, not on this branch. Safe to merge once the
-            package is published (the release job that opened this has already done so).
+            CodeArtifact. Bumps the default version the launch script installs, and has
+            auto-merge on: it lands once ccc-marketplace's required Validate checks pass.
+            This branch is rebuilt on every release; the pin lives in the ARTEX repo's
+            release, so change it there, not on this branch.
