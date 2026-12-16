@@ -415,7 +415,7 @@ jobs:
           grep -q "ARTEX_MCP_VERSION:-${version}}" "$LAUNCH" \
             || { echo "::error::pin not rewritten to ${version} in $LAUNCH"; exit 1; }
       - name: Open or refresh the pin-bump pull request
-        uses: concoursetech/actions/open-sync-pr@v1
+        uses: concoursetech/actions/open-sync-pr@17ff23dfc1a098207293588c02bb8ade66cd0bbb # v1
         with:
           token: ${{ steps.token.outputs.token }}
           branch: bot/artex-mcp-pin
