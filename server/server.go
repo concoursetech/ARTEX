@@ -2445,7 +2445,10 @@ func (s *Server) taskCoverageSummary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-	l, err := as.CoverageLedger(taskID)
+	// Bind the ledger reads to the request context: the MCP enrichment polls this
+	// endpoint on a short per-call deadline, so when it stops waiting the DB reads
+	// are canceled instead of running on and holding connections.
+	l, err := as.CoverageLedgerContext(r.Context(), taskID)
 	if err != nil {
 		log.Printf("[coverage] ledger summary query failed for task %d: %v", taskID, err)
 		writeErr(w, 500, "coverage ledger query failed")
