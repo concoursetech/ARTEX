@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.7.7] - 2026-12-16
+
+### Added
+
+- **MCP: coverage gaps in `artex_get_task`.** The tool enriches each task with a `coverage_gaps` summary — the unexamined risk classes, the open-gap count and completeness drawn from the coverage ledger — so a task with 0 findings but unexamined risk classes reads as an incomplete run rather than a clean pass (docs/MCP_SERVER.md). A new read-only endpoint `GET /api/tasks/{id}/coverage/summary` serves the compact view: unlike `/coverage` it never refreshes the frontier or writes coverage state and returns a small payload, so a frequently polled caller neither changes persisted state nor is truncated by the client body cap. Its ledger reads are bound to the request context, so an abandoned poll cancels them instead of leaving queries to hold database connections. The enrichment needs both the MCP package and the ARTEX API at this release or newer; a newer MCP against an older API gets a 404 and reports `tracked:false`.
+- **MCP: per-task budgets through `artex_create_task`.** `artex_create_task` accepts optional create-time budget caps — `task_budget_tokens`, `task_budget_turns`, `intent_budget_tokens`, `intent_budget_turns` — forwarded to the new task; 0 or omitted uses the `ARTEX_*_BUDGET_*` env default. Per-task budgets are set only at creation (migration 0039).
+
 ## [0.7.6] - 2026-12-15
 
 ### Fixed
