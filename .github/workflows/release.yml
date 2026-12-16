@@ -383,7 +383,10 @@ jobs:
     if: github.event_name == 'push' && vars.FILE_SYNC_APP_ID != ''
     runs-on: ubuntu-latest
     # The App's private key (FILE_SYNC_APP_PRIVATE_KEY) is a secret in this environment,
-    # restricted to this repository's main, so a workflow on another ref cannot read it.
+    # whose deployment policy must allow this repo's release tags (v*) — the release runs
+    # on a tag, so a branch-only ("main") policy rejects the job before any step. The v*
+    # restriction keeps a workflow on any other ref from reading the key (tag creation is
+    # itself gated by the v* tag protection rule).
     environment: marketplace-sync
     permissions:
       contents: read
