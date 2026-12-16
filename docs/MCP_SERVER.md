@@ -50,7 +50,7 @@ Each release tag publishes `@concoursetech/artex-mcp-server` to Concourse's npm 
 
 - Read-only: `artex_health`, `artex_list_tasks`, `artex_get_task`, `artex_list_findings`, `artex_get_task_coverage`, `artex_get_task_frontier`, `artex_get_task_egress`, `artex_get_task_report`, `artex_list_task_templates`, `artex_list_task_goals`, `artex_list_task_intents`, `artex_list_pending_approvals`, `artex_list_task_credentials`
 - Operator actions: `artex_create_task`, `artex_start_finding_retest`, `artex_create_task_template`, `artex_update_task_template`, `artex_edit_goal`, `artex_control_intent`, `artex_control_task`, `artex_add_task_credential`, `artex_extend_task_timeout`
-`artex_get_task` enriches the task with a `coverage_gaps` summary (untested risk classes and open gaps from the coverage ledger): a task with 0 findings but unexamined risk classes is an incomplete run, not a clean pass. (`coverage_gaps` is available from MCP server 0.4.0; a pinned older image in the install example above will not include it.)
+`artex_get_task` enriches the task with a `coverage_gaps` summary (untested risk classes and open gaps from the coverage ledger): a task with 0 findings but unexamined risk classes is an incomplete run, not a clean pass. (`coverage_gaps` ships in the first release published after this change; the `@0.7.5` pin in the install example above predates it, so bump that pin to the release tag that includes this once it is published.)
 
 `artex_extend_task_timeout` extends a task's wall-clock timeout (`POST /api/tasks/{id}/extend`). It takes `task_id` and `seconds` (1–3600) to add to the remaining timeout budget. The task must be non-terminal and already have a timeout configured.
 
