@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -399,5 +400,96 @@ func TestCreateTaskForwardsPerTaskBudget(t *testing.T) {
 	}
 	if body != nil {
 		t.Errorf("an over-range budget must not start a task, but a POST body was sent: %#v", body)
+	}
+}
+
+func TestGetTaskEnrichesCoverageGaps(t *testing.T) {
+	coverageEnabled := true
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/tasks/5":
+			_, _ = w.Write([]byte(`{"id":"5","status":"done","goals_met":8,"goals_total":8,"findings":{"critical":0,"high":0,"medium":0,"low":0},"tokens":{"input_tokens":21529844}}`))
+		case "/api/tasks/5/coverage/summary":
+			if !coverageEnabled {
+				_, _ = w.Write([]byte(`{"enabled":false}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"enabled":true,"unexamined":["broken access control","unrestricted file upload / stored xss"],"open_gap_count":2,"completeness":{"complete":true,"state":"complete","caveat":"Run ended normally."}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+	client, err := newAPIClient(ts.URL, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newMCPServer(client)
+
+	out, err := srv.callTool(context.Background(), "artex_get_task", json.RawMessage(`{"task_id":"5"}`))
+	if err != nil {
+		t.Fatalf("get_task: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(out), &m); err != nil {
+		t.Fatalf("result not JSON: %v\n%s", err, out)
+	}
+	// Original task fields preserved (big token count intact via UseNumber).
+	if m["id"] != "5" || m["status"] != "done" {
+		t.Errorf("task fields lost: %#v", m)
+	}
+	if !strings.Contains(out, `"input_tokens":21529844`) {
+		t.Errorf("large token count not preserved as an integer in output: %s", out)
+	}
+	cg, ok := m["coverage_gaps"].(map[string]any)
+	if !ok {
+		t.Fatalf("no coverage_gaps in result: %s", out)
+	}
+	if cg["tracked"] != true || fmt.Sprint(cg["untested_risk_class_count"]) != "2" || fmt.Sprint(cg["open_gap_count"]) != "2" {
+		t.Errorf("coverage_gaps wrong: %#v", cg)
+	}
+	if _, hasWarn := cg["warning"]; !hasWarn {
+		t.Errorf("expected a warning when risk classes are untested: %#v", cg)
+	}
+	classes, _ := cg["untested_risk_classes"].([]any)
+	if len(classes) != 2 {
+		t.Errorf("untested_risk_classes: %#v", cg["untested_risk_classes"])
+	}
+
+	// Coverage disabled → tracked:false, and get_task still returns the task.
+	coverageEnabled = false
+	out, err = srv.callTool(context.Background(), "artex_get_task", json.RawMessage(`{"task_id":"5"}`))
+	if err != nil {
+		t.Fatalf("get_task (cov disabled): %v", err)
+	}
+	_ = json.Unmarshal([]byte(out), &m)
+	if cg, _ := m["coverage_gaps"].(map[string]any); cg["tracked"] != false {
+		t.Errorf("expected tracked:false when coverage disabled: %#v", m["coverage_gaps"])
+	}
+	if m["id"] != "5" {
+		t.Errorf("task still expected when coverage disabled: %#v", m)
+	}
+}
+
+func TestWithCoverageGapsGuardsNullAndTrailing(t *testing.T) {
+	sum := map[string]any{"tracked": true}
+	// JSON null decodes to a nil map — must not panic, must return input unchanged.
+	if got := withCoverageGaps("null", sum); got != "null" {
+		t.Errorf("null body: got %q, want unchanged", got)
+	}
+	// Trailing data after the object: leave untouched.
+	in := `{"id":"5"} {"x":1}`
+	if got := withCoverageGaps(in, sum); got != in {
+		t.Errorf("trailing data: got %q, want unchanged", got)
+	}
+	// A normal object gets the field spliced in.
+	got := withCoverageGaps(`{"id":"5"}`, sum)
+	var m map[string]any
+	if err := json.Unmarshal([]byte(got), &m); err != nil {
+		t.Fatalf("result not JSON: %v", err)
+	}
+	if _, ok := m["coverage_gaps"].(map[string]any); !ok {
+		t.Errorf("coverage_gaps not spliced: %s", got)
 	}
 }

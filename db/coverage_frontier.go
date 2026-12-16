@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -483,7 +484,7 @@ func (s *AssetStore) effectiveCoverageRiskAreas(taskID int64) ([]string, bool, e
 		return nil, false, err
 	}
 	var goalClasses []string
-	if err := s.scanStrings(&goalClasses, `SELECT DISTINCT lower(btrim(n.payload->>'vulnclass')) FROM exploration_nodes n
+	if err := s.scanStrings(context.Background(), &goalClasses, `SELECT DISTINCT lower(btrim(n.payload->>'vulnclass')) FROM exploration_nodes n
 JOIN tasks t ON t.exploration_id=n.exploration_id
 WHERE t.id=$1 AND n.kind='goal' AND COALESCE(btrim(n.payload->>'vulnclass'),'')<>'' ORDER BY 1`, taskID); err != nil {
 		return nil, false, err
@@ -504,7 +505,7 @@ func (s *AssetStore) taskFrontierActors(taskID int64) []string {
 		return []string{""}
 	}
 	var usernames []string
-	if err := s.scanStrings(&usernames, `SELECT DISTINCT btrim(username) FROM task_credentials
+	if err := s.scanStrings(context.Background(), &usernames, `SELECT DISTINCT btrim(username) FROM task_credentials
 WHERE task_id=$1 AND btrim(username)<>'' ORDER BY 1 LIMIT $2`, taskID, maxFrontierActors); err != nil || len(usernames) == 0 {
 		return []string{""}
 	}

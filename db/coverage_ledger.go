@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -227,10 +228,20 @@ func (s *AssetStore) CoverageEntryCount(taskID int64) (int, error) {
 }
 
 // CoverageLedger loads the ledger document of a task: its entries, the mandatory
-// classes (goal vulnclass), the findings per class and the task's end state.
+// classes (goal vulnclass), the findings per class and the task's end state. It is a
+// background-context wrapper over CoverageLedgerContext for callers (the planner,
+// the full coverage handler) that have no request context to cancel on.
 func (s *AssetStore) CoverageLedger(taskID int64) (*CoverageLedger, error) {
+	return s.CoverageLedgerContext(context.Background(), taskID)
+}
+
+// CoverageLedgerContext is CoverageLedger bound to a cancelable context: every query
+// runs under ctx so a caller that has stopped waiting (e.g. the MCP get_task
+// enrichment past its short per-call deadline) cancels the ledger reads instead of
+// leaving them to run and hold connections.
+func (s *AssetStore) CoverageLedgerContext(ctx context.Context, taskID int64) (*CoverageLedger, error) {
 	var entries []CoverageEntry
-	rows, err := s.db.Query(`SELECT surface, risk_area, COALESCE(vector,''), COALESCE(actor,''), outcome, evidence, reason, worker, COALESCE(intent_id,0), updated_at
+	rows, err := s.db.QueryContext(ctx, `SELECT surface, risk_area, COALESCE(vector,''), COALESCE(actor,''), outcome, evidence, reason, worker, COALESCE(intent_id,0), updated_at
 FROM coverage_ledger WHERE task_id=$1 ORDER BY risk_area, surface, vector`, taskID)
 	if err != nil {
 		return nil, err
@@ -247,13 +258,13 @@ FROM coverage_ledger WHERE task_id=$1 ORDER BY risk_area, surface, vector`, task
 		return nil, err
 	}
 	var classes []string
-	if err := s.scanStrings(&classes, `SELECT DISTINCT lower(btrim(n.payload->>'vulnclass')) FROM exploration_nodes n
+	if err := s.scanStrings(ctx, &classes, `SELECT DISTINCT lower(btrim(n.payload->>'vulnclass')) FROM exploration_nodes n
 JOIN tasks t ON t.exploration_id=n.exploration_id
 WHERE t.id=$1 AND n.kind='goal' AND COALESCE(btrim(n.payload->>'vulnclass'),'')<>'' ORDER BY 1`, taskID); err != nil {
 		return nil, err
 	}
 	byClass := map[string]int{}
-	frows, err := s.db.Query(`SELECT lower(btrim(vulnclass)), COUNT(*) FROM findings WHERE task_id=$1 AND btrim(vulnclass)<>'' GROUP BY 1`, taskID)
+	frows, err := s.db.QueryContext(ctx, `SELECT lower(btrim(vulnclass)), COUNT(*) FROM findings WHERE task_id=$1 AND btrim(vulnclass)<>'' GROUP BY 1`, taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -273,7 +284,7 @@ WHERE t.id=$1 AND n.kind='goal' AND COALESCE(btrim(n.payload->>'vulnclass'),'')<
 	var paused, budget, pastDeadline bool
 	// end_reason is per run (cleared when a revive moves the task back to running),
 	// so a budget wrap-up of an earlier run never marks a later one.
-	if err := s.db.QueryRow(`SELECT t.status, COALESCE(t.paused,false), t.end_reason=$2,
+	if err := s.db.QueryRowContext(ctx, `SELECT t.status, COALESCE(t.paused,false), t.end_reason=$2,
   COALESCE(t.deadline_at IS NOT NULL AND t.completed_at IS NOT NULL AND t.completed_at >= t.deadline_at, false)
 FROM tasks t WHERE t.id=$1`, taskID, EndReasonBudget).Scan(&status, &paused, &budget, &pastDeadline); err != nil {
 		return nil, err
@@ -283,8 +294,8 @@ FROM tasks t WHERE t.id=$1`, taskID, EndReasonBudget).Scan(&status, &paused, &bu
 	return l, nil
 }
 
-func (s *AssetStore) scanStrings(out *[]string, q string, args ...any) error {
-	rows, err := s.db.Query(q, args...)
+func (s *AssetStore) scanStrings(ctx context.Context, out *[]string, q string, args ...any) error {
+	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return err
 	}
