@@ -928,6 +928,7 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "DELETE /api/task-archives/{id}", perm.Authenticated, s.queueTaskArchiveDelete)
 	s.handle(mux, "POST /api/task-archives/delete/batch", perm.Authenticated, s.deleteTaskArchivesBatch)
 	s.handle(mux, "GET /api/tasks/{id}/coverage", perm.Authenticated, s.taskCoverage)
+	s.handle(mux, "GET /api/tasks/{id}/coverage/summary", perm.Authenticated, s.taskCoverageSummary) // read-only compact ledger summary (no frontier refresh)
 	s.handle(mux, "GET /api/tasks/{id}/coverage/frontier", perm.Authenticated, s.taskCoverageFrontier)
 	s.handle(mux, "POST /api/tasks/{id}/coverage/waive", perm.Authenticated, s.waiveTaskCoverageFrontier)
 	s.handle(mux, "GET /api/tasks/{id}/coverage-graph", perm.Authenticated, s.taskCoverageGraph)
@@ -2420,6 +2421,46 @@ func (s *Server) taskCoverage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, cov)
+}
+
+// taskCoverageSummary is a read-only, compact view of a task's coverage ledger:
+// the unexamined risk classes, the open-gap count, and completeness — no coverage
+// entries and no frontier refresh. Unlike taskCoverage it never writes frontier
+// cells for coverage-mode tasks and returns a small payload, so a frequently
+// polled read-only caller (the MCP get_task enrichment) can use it without causing
+// a write or being truncated by a body cap.
+func (s *Server) taskCoverageSummary(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.m.Task(r.PathValue("id"))
+	if !ok {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	if !t.CoverageEnabled {
+		writeJSON(w, 200, map[string]any{"enabled": false})
+		return
+	}
+	as := s.m.Assets()
+	if as == nil {
+		writeErr(w, 503, "asset store not enabled")
+		return
+	}
+	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	l, err := as.CoverageLedger(taskID)
+	if err != nil {
+		log.Printf("[coverage] ledger summary query failed for task %d: %v", taskID, err)
+		writeErr(w, 500, "coverage ledger query failed")
+		return
+	}
+	unexamined := l.Unexamined
+	if unexamined == nil {
+		unexamined = []string{}
+	}
+	writeJSON(w, 200, map[string]any{
+		"enabled":        true,
+		"unexamined":     unexamined,
+		"open_gap_count": len(l.Gaps),
+		"completeness":   l.Completeness,
+	})
 }
 
 // taskCoverageGraph returns the force-directed asset coverage graph for a task:

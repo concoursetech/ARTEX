@@ -507,17 +507,20 @@ func taskArg(rawArgs json.RawMessage) (string, error) {
 // It never fails the caller: any error, or a task without coverage tracking,
 // yields a {"tracked": false} note.
 func (s *mcpServer) coverageSummary(ctx context.Context, id string) map[string]any {
-	body, err := s.client.do(ctx, http.MethodGet, "/api/tasks/"+id+"/coverage", nil)
+	// A short, dedicated deadline: a slow coverage read must not hold up the
+	// already-fetched task or the serial stdio loop.
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	// The compact, read-only summary endpoint: no coverage entries, no frontier
+	// refresh (so this read never writes), small enough not to hit the body cap.
+	body, err := s.client.do(cctx, http.MethodGet, "/api/tasks/"+id+"/coverage/summary", nil)
 	if err != nil {
 		return map[string]any{"tracked": false, "note": "coverage ledger not available for this task"}
 	}
 	var c struct {
-		Enabled bool `json:"enabled"`
-		Gaps    []struct {
-			Kind     string `json:"kind"`
-			RiskArea string `json:"risk_area"`
-		} `json:"gaps"`
+		Enabled      bool     `json:"enabled"`
 		Unexamined   []string `json:"unexamined"`
+		OpenGapCount int      `json:"open_gap_count"`
 		Completeness *struct {
 			Complete bool   `json:"complete"`
 			State    string `json:"state"`
@@ -538,7 +541,7 @@ func (s *mcpServer) coverageSummary(ctx context.Context, id string) map[string]a
 		"tracked":                   true,
 		"untested_risk_classes":     untested,
 		"untested_risk_class_count": len(untested),
-		"open_gap_count":            len(c.Gaps),
+		"open_gap_count":            c.OpenGapCount,
 	}
 	if c.Completeness != nil {
 		out["completeness_state"] = c.Completeness.State
@@ -547,8 +550,10 @@ func (s *mcpServer) coverageSummary(ctx context.Context, id string) map[string]a
 	switch {
 	case len(untested) > 0:
 		out["warning"] = fmt.Sprintf("%d risk class(es) were never tested; a 0-finding result is NOT a clean pass until these are covered. Read artex_get_task_report for detail.", len(untested))
-	case c.Completeness != nil && !c.Completeness.Complete:
-		out["warning"] = "the run did not complete normally (" + c.Completeness.State + "); unexamined classes and open gaps were not covered."
+	case c.OpenGapCount > 0:
+		out["warning"] = fmt.Sprintf("%d coverage gap(s) unresolved; a 0-finding result is not a clean pass until they are closed. Read artex_get_task_report for detail.", c.OpenGapCount)
+	case c.Completeness != nil && !c.Completeness.Complete && c.Completeness.Caveat != "":
+		out["warning"] = c.Completeness.Caveat
 	}
 	return out
 }
@@ -560,7 +565,13 @@ func withCoverageGaps(taskJSON string, summary map[string]any) string {
 	dec := json.NewDecoder(strings.NewReader(taskJSON))
 	dec.UseNumber()
 	var m map[string]any
-	if err := dec.Decode(&m); err != nil {
+	// A non-object body (including JSON null, which decodes to a nil map) or any
+	// trailing data after the object: leave the response untouched rather than
+	// panic on a nil-map write or silently drop trailing bytes.
+	if err := dec.Decode(&m); err != nil || m == nil {
+		return taskJSON
+	}
+	if dec.More() {
 		return taskJSON
 	}
 	m["coverage_gaps"] = summary

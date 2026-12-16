@@ -410,12 +410,12 @@ func TestGetTaskEnrichesCoverageGaps(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/tasks/5":
 			_, _ = w.Write([]byte(`{"id":"5","status":"done","goals_met":8,"goals_total":8,"findings":{"critical":0,"high":0,"medium":0,"low":0},"tokens":{"input_tokens":21529844}}`))
-		case "/api/tasks/5/coverage":
+		case "/api/tasks/5/coverage/summary":
 			if !coverageEnabled {
 				_, _ = w.Write([]byte(`{"enabled":false}`))
 				return
 			}
-			_, _ = w.Write([]byte(`{"enabled":true,"unexamined":["broken access control","unrestricted file upload / stored xss"],"gaps":[{"kind":"unrecorded_risk_class","risk_area":"broken access control"},{"kind":"unrecorded_risk_class","risk_area":"unrestricted file upload / stored xss"}],"completeness":{"complete":true,"state":"complete","caveat":"Run ended normally."}}`))
+			_, _ = w.Write([]byte(`{"enabled":true,"unexamined":["broken access control","unrestricted file upload / stored xss"],"open_gap_count":2,"completeness":{"complete":true,"state":"complete","caveat":"Run ended normally."}}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -469,5 +469,27 @@ func TestGetTaskEnrichesCoverageGaps(t *testing.T) {
 	}
 	if m["id"] != "5" {
 		t.Errorf("task still expected when coverage disabled: %#v", m)
+	}
+}
+
+func TestWithCoverageGapsGuardsNullAndTrailing(t *testing.T) {
+	sum := map[string]any{"tracked": true}
+	// JSON null decodes to a nil map — must not panic, must return input unchanged.
+	if got := withCoverageGaps("null", sum); got != "null" {
+		t.Errorf("null body: got %q, want unchanged", got)
+	}
+	// Trailing data after the object: leave untouched.
+	in := `{"id":"5"} {"x":1}`
+	if got := withCoverageGaps(in, sum); got != in {
+		t.Errorf("trailing data: got %q, want unchanged", got)
+	}
+	// A normal object gets the field spliced in.
+	got := withCoverageGaps(`{"id":"5"}`, sum)
+	var m map[string]any
+	if err := json.Unmarshal([]byte(got), &m); err != nil {
+		t.Fatalf("result not JSON: %v", err)
+	}
+	if _, ok := m["coverage_gaps"].(map[string]any); !ok {
+		t.Errorf("coverage_gaps not spliced: %s", got)
 	}
 }
