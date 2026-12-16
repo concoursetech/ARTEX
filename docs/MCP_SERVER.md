@@ -8,27 +8,21 @@
 go build -trimpath -o artex-mcp-server ./cmd/artex-mcp-server
 ```
 
-## Run from the published package
+## Run the local binary
 
-Each release tag publishes `@concoursetech/artex-mcp-server` to Concourse's npm registry (AWS CodeArtifact, `registry.onconcourse.com`): static binaries for macOS (arm64, x64), Linux (x64, arm64) and Windows (x64) behind a small Node shim, built from `npm/artex-mcp-server`. Versions are immutable. Nothing needs to be installed beyond pnpm and the Concourse registry setup (`curl -fsSL https://cdn.onconcourse.com/registry/setup.sh | sh`), whose `registry-token` helper authenticates the download. Pin the version in `.mcp.json`:
+Configure your MCP client to start the binary built above. Supply the environment
+variables below through your client's environment or secret manager.
 
 ```json
 {
   "mcpServers": {
     "artex": {
       "type": "stdio",
-      "command": "pnpm",
-      "args": ["--silent", "dlx", "@concoursetech/artex-mcp-server@0.7.5"],
-      "env": {
-        "ARTEX_URL": "${ARTEX_URL:-http://127.0.0.1:8787}",
-        "ARTEX_TOKEN": "${ARTEX_TOKEN:-}"
-      }
+      "command": "/absolute/path/to/artex-mcp-server"
     }
   }
 }
 ```
-
-`--silent` keeps pnpm's progress output off stdout, which is the MCP channel. The server runs as a native process, so a loopback `ARTEX_URL` reaches ARTEX on the same machine directly. The shim also reads `ARTEX_URL` and `ARTEX_TOKEN` from `~/.config/artex/mcp.env` (`KEY=value` lines, mode 600; the environment wins), for clients that start servers with a minimal environment, and defaults `ARTEX_URL` to `http://127.0.0.1:8787`.
 
 ## Configuration
 
@@ -50,7 +44,7 @@ Each release tag publishes `@concoursetech/artex-mcp-server` to Concourse's npm 
 
 - Read-only: `artex_health`, `artex_list_tasks`, `artex_get_task`, `artex_list_findings`, `artex_get_task_coverage`, `artex_get_task_frontier`, `artex_get_task_egress`, `artex_get_task_report`, `artex_list_task_templates`, `artex_list_task_goals`, `artex_list_task_intents`, `artex_list_pending_approvals`, `artex_list_task_credentials`
 - Operator actions: `artex_create_task`, `artex_start_finding_retest`, `artex_create_task_template`, `artex_update_task_template`, `artex_edit_goal`, `artex_control_intent`, `artex_control_task`, `artex_add_task_credential`, `artex_extend_task_timeout`
-`artex_get_task` enriches the task with a `coverage_gaps` summary (untested risk classes and open gaps from the coverage ledger): a task with 0 findings but unexamined risk classes is an incomplete run, not a clean pass. (`coverage_gaps` ships in the first release published after this change; the `@0.7.5` pin in the install example above predates it, so bump that pin to the release tag that includes this once it is published. The enrichment also requires an ARTEX API that serves `GET /api/tasks/{id}/coverage/summary`: a newer MCP package pointed at an older API gets a 404 and reports `tracked:false` even for a task that has a coverage ledger, so upgrade both the MCP package and the ARTEX deployment together.)
+`artex_get_task` enriches the task with a `coverage_gaps` summary (untested risk classes and open gaps from the coverage ledger): a task with 0 findings but unexamined risk classes is an incomplete run, not a clean pass. This requires an ARTEX API that serves `GET /api/tasks/{id}/coverage/summary`. Older APIs may return 404 and cause the server to report `tracked:false`.
 
 `artex_extend_task_timeout` extends a task's wall-clock timeout (`POST /api/tasks/{id}/extend`). It takes `task_id` and `seconds` (1–3600) to add to the remaining timeout budget. The task must be non-terminal and already have a timeout configured.
 
